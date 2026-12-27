@@ -1,0 +1,230 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: cosmosnodes.cosmos.deferlabs.dev
+spec:
+  group: cosmos.deferlabs.dev
+  names:
+    kind: CosmosNode
+    listKind: CosmosNodeList
+    plural: cosmosnodes
+    shortNames:
+    - cnode
+    singular: cosmosnode
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.replicas
+      name: Replicas
+      type: integer
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: CosmosNode is the Schema for the cosmosnodes API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: CosmosNodeSpec defines the desired state of a CosmosNode.
+            properties:
+              chain:
+                description: ChainSpec configures the Cosmos SDK / CometBFT chain
+                  binary and settings.
+                properties:
+                  appDbBackend:
+                    description: Optional Cosmos SDK app.toml app-db-backend; defaults
+                      to dbBackend if unset.
+                    enum:
+                    - goleveldb
+                    - pebbledb
+                    type: string
+                  appTomlOverrides:
+                    description: Optional raw TOML snippet merged into app.toml.
+                    type: string
+                  binary:
+                    description: Binary executable name on $PATH (e.g. "gaiad").
+                    minLength: 1
+                    type: string
+                  configTomlOverrides:
+                    description: Optional raw TOML snippet merged into config.toml.
+                    type: string
+                  dbBackend:
+                    default: goleveldb
+                    description: CometBFT config.toml db_backend.
+                    enum:
+                    - goleveldb
+                    - pebbledb
+                    type: string
+                  home:
+                    default: /chain
+                    description: Chain home directory mounted inside the container
+                      (e.g. "/chain").
+                    type: string
+                  id:
+                    description: Genesis chain-id (e.g. "cosmoshub-4").
+                    minLength: 1
+                    type: string
+                  image:
+                    description: Container image for the chain node (e.g. "ghcr.io/cosmos/gaia:v29.2.1").
+                    minLength: 1
+                    type: string
+                required:
+                - binary
+                - id
+                - image
+                type: object
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: Optional nodeSelector to target NVMe-equipped hosts (never
+                  use nodeName).
+                type: object
+              replicas:
+                default: 1
+                description: Number of RPC node replicas.
+                format: int32
+                minimum: 0
+                type: integer
+              storage:
+                description: StorageSpec configures the per-ordinal local NVMe PersistentVolumeClaim.
+                properties:
+                  fsOwnership:
+                    description: FSOwnershipSpec configures non-root UID/GID ownership
+                      for local-path HostPath PVs.
+                    properties:
+                      chownInitContainer:
+                        default: true
+                        description: |-
+                          Run a root init container to chown the chain home directory (required on K3s local-path
+                          because kubelet ignores securityContext.fsGroup on HostPath-backed PVs).
+                        type: boolean
+                      runAsGroup:
+                        default: 1025
+                        format: int64
+                        type: integer
+                      runAsUser:
+                        default: 1025
+                        format: int64
+                        type: integer
+                    type: object
+                  size:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: Requested PVC size (advisory only on local-path-provisioner).
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  storageClassName:
+                    description: StorageClassName for K3s local NVMe provisioning
+                      (e.g. "local-nvme").
+                    minLength: 1
+                    type: string
+                required:
+                - size
+                - storageClassName
+                type: object
+            required:
+            - chain
+            - replicas
+            - storage
+            type: object
+          status:
+            description: CosmosNodeStatus defines the observed state of a CosmosNode.
+            properties:
+              conditions:
+                description: Standard Kubernetes status conditions.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: Most recent .metadata.generation observed by the controller.
+                format: int64
+                type: integer
+              phase:
+                description: NodePhase summarizes the current lifecycle phase.
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

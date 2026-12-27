@@ -1,0 +1,55 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - persistentvolumeclaims
+  - pods
+  - secrets
+  - services
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - cosmos.deferlabs.dev
+  resources:
+  - cosmosnodes
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - cosmos.deferlabs.dev
+  resources:
+  - cosmosnodes/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - cosmos.deferlabs.dev
+  resources:
+  - cosmosnodes/status
+  verbs:
+  - get
+  - patch
+  - update
