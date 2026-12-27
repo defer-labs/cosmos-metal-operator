@@ -1,0 +1,171 @@
+package comet
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+func TestClient_StatusAndABCIInfo(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			_, _ = w.Write([]byte(`{
+				"jsonrpc":"2.0",
+				"result":{
+					"node_info":{"id":"abc123","network":"cosmoshub-4"},
+					"sync_info":{"latest_block_height":"8500000","catching_up":false}
+				}
+			}`))
+		case "/abci_info":
+			_, _ = w.Write([]byte(`{
+				"jsonrpc":"2.0",
+				"result":{
+					"response":{
+						"data":"gaia",
+						"version":"v22.0.0",
+						"app_version":"22",
+						"last_block_height":"8499999",
+						"last_block_app_hash":"DEADBEEF"
+					}
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, srv.Client())
+	ctx := context.Background()
+
+	st, err := c.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.Network != "cosmoshub-4" || st.LatestBlockHeight != 8500000 || st.CatchingUp {
+		t.Fatalf("unexpected status: %+v", st)
+	}
+
+	info, err := c.ABCIInfo(ctx)
+	if err != nil {
+		t.Fatalf("ABCIInfo: %v", err)
+	}
+	// Note: simulates the Round 2 case where CometBFT /status is H while ABCI is H-1.
+	if info.LastBlockHeight != 8499999 || info.AppVersion != 22 {
+		t.Fatalf("unexpected abci_info: %+v", info)
+	}
+}
+
+func TestClient_CurrentPlanAndAppliedPlan(t *testing.T) {
+	// Build protobuf QueryCurrentPlanResponse { Plan { name: "v3", height: 8500000, info: "{}" } }.
+	var planBuf []byte
+	planBuf = protowire.AppendTag(planBuf, 1, protowire.BytesType)
+	planBuf = protowire.AppendString(planBuf, "v3")
+	planBuf = protowire.AppendTag(planBuf, 3, protowire.VarintType)
+	planBuf = protowire.AppendVarint(planBuf, 8500000)
+	planBuf = protowire.AppendTag(planBuf, 4, protowire.BytesType)
+	planBuf = protowire.AppendString(planBuf, `{"binaries":{}}`)
+
+	var currentResp []byte
+	currentResp = protowire.AppendTag(currentResp, 1, protowire.BytesType)
+	currentResp = protowire.AppendBytes(currentResp, planBuf)
+
+	var appliedResp []byte
+	appliedResp = protowire.AppendTag(appliedResp, 1, protowire.VarintType)
+	appliedResp = protowire.AppendVarint(appliedResp, 8500000)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/abci_query" {
+			http.NotFound(w, r)
+			return
+		}
+		path := r.URL.Query().Get("path")
+		switch path {
+		case `"/cosmos.upgrade.v1beta1.Query/CurrentPlan"`:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"response": map[string]any{
+						"code":  0,
+						"value": base64.StdEncoding.EncodeToString(currentResp),
+					},
+				},
+			})
+		case `"/cosmos.upgrade.v1beta1.Query/AppliedPlan"`:
+			wantHex := "0x" + hex.EncodeToString(encodeAppliedPlanRequest("v3"))
+			val := ""
+			if r.URL.Query().Get("data") == wantHex {
+				val = base64.StdEncoding.EncodeToString(appliedResp)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"result": map[string]any{
+					"response": map[string]any{
+						"code":  0,
+						"value": val,
+					},
+				},
+			})
+		default:
+			t.Fatalf("unexpected abci_query path: %s", path)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, srv.Client())
+	ctx := context.Background()
+
+	plan, err := c.CurrentPlan(ctx)
+	if err != nil {
+		t.Fatalf("CurrentPlan: %v", err)
+	}
+	if plan == nil || plan.Name != "v3" || plan.Height != 8500000 {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+
+	h, err := c.AppliedPlan(ctx, "v3")
+	if err != nil {
+		t.Fatalf("AppliedPlan(v3): %v", err)
+	}
+	if h != 8500000 {
+		t.Fatalf("AppliedPlan(v3): got %d, want 8500000", h)
+	}
+
+	hNone, err := c.AppliedPlan(ctx, "v99")
+	if err != nil {
+		t.Fatalf("AppliedPlan(v99): %v", err)
+	}
+	if hNone != 0 {
+		t.Fatalf("AppliedPlan(v99): got %d, want 0", hNone)
+	}
+}
+
+func TestReadUpgradeInfo(t *testing.T) {
+	dir := t.TempDir()
+	_, err := ReadUpgradeInfo(dir)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+
+	content := `{"name":"v3","time":"0001-01-01T00:00:00Z","height":8500000,"info":"test"}`
+	if err := os.WriteFile(filepath.Join(dir, UpgradeInfoFilename), []byte(content), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	info, err := ReadUpgradeInfo(dir)
+	if err != nil {
+		t.Fatalf("ReadUpgradeInfo: %v", err)
+	}
+	if info.Name != "v3" || info.Height != 8500000 {
+		t.Fatalf("unexpected UpgradeInfo: %+v", info)
+	}
+}

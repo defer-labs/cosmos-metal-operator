@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: phase0-nvme-pvc
+  namespace: default
+spec:
+  storageClassName: local-nvme
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi # Advisory request only; local-path-provisioner does not enforce quotas.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: phase0-gaiad
+  namespace: default
+  labels:
+    app: phase0-gaiad
+spec:
+  # Use nodeSelector / affinity (NEVER nodeName, which bypasses WaitForFirstConsumer scheduling).
+  # Uncomment once your NVMe nodes are labeled:
+  # nodeSelector:
+  #   node-role.kubernetes.io/nvme: "true"
+  terminationGracePeriodSeconds: 60
+  initContainers:
+    # Kubelet ignores securityContext.fsGroup on HostPath-backed local-path PVs,
+    # so we normalize ownership once as root before non-root containers run.
+    - name: volume-perms
+      image: busybox:1.36
+      securityContext:
+        runAsUser: 0
+      command: ["sh", "-c", "chown 1025:1025 /chain"]
+      volumeMounts:
+        - name: chain-data
+          mountPath: /chain
+    - name: chain-init
+      image: ghcr.io/cosmos/gaia:v29.2.1
+      securityContext:
+        runAsUser: 1025
+        runAsGroup: 1025
+        runAsNonRoot: true
+      command: ["sh", "-c"]
+      args:
+        - |
+          set -eu
+          if [ ! -d /chain/data/application.db ]; then
+            gaiad init phase0-k3s --chain-id cosmoshub-phase0-k3s --home /chain
+            gaiad keys add validator --keyring-backend test --home /chain
+            VAL_ADDR=$(gaiad keys show validator -a --keyring-backend test --home /chain)
+            gaiad genesis add-genesis-account "$VAL_ADDR" 1000000000000uatom --home /chain
+            gaiad genesis gentx validator 500000000000uatom --chain-id cosmoshub-phase0-k3s --keyring-backend test --home /chain
+            gaiad genesis collect-gentxs --home /chain
+            sed -i 's/timeout_commit = "5s"/timeout_commit = "1s"/' /chain/config/config.toml
+            sed -i 's|laddr = "tcp://127.0.0.1:26657"|laddr = "tcp://0.0.0.0:26657"|' /chain/config/config.toml
+            sed -i 's/^db_backend = .*/db_backend = "pebbledb"/' /chain/config/config.toml
+            sed -i 's/^app-db-backend = .*/app-db-backend = "pebbledb"/' /chain/config/app.toml
+            sed -i 's/^minimum-gas-prices = .*/minimum-gas-prices = "0uatom"/' /chain/config/app.toml
+            sed -i 's/"stake"/"uatom"/g' /chain/config/genesis.json
+          fi
+      volumeMounts:
+        - name: chain-data
+          mountPath: /chain
+  containers:
+    - name: node
+      image: ghcr.io/cosmos/gaia:v29.2.1
+      securityContext:
+        runAsUser: 1025
+        runAsGroup: 1025
+        runAsNonRoot: true
+      command: ["gaiad"]
+      args: ["start", "--home", "/chain", "--db_backend", "pebbledb"]
+      ports:
+        - name: rpc
+          containerPort: 26657
+      volumeMounts:
+        - name: chain-data
+          mountPath: /chain
+  volumes:
+    - name: chain-data
+      persistentVolumeClaim:
+        claimName: phase0-nvme-pvc

@@ -1,0 +1,25 @@
+# Dedicated bare-metal NVMe StorageClass for K3s's bundled local-path-provisioner.
+#
+# Prerequisite: Ensure the K3s local-path-config ConfigMap (in kube-system) includes
+# /mnt/nvme/cosmos (or your verified NVMe mount path) in nodePathMap for eligible NVMe nodes:
+#
+#   {
+#     "nodePathMap": [
+#       {
+#         "node": "DEFAULT_PATH_FOR_NON_LISTED_NODES",
+#         "paths": ["/mnt/nvme/cosmos"]
+#       }
+#     ]
+#   }
+#
+# Verify `/mnt/nvme/cosmos` is on the NVMe block device (`findmnt /mnt/nvme/cosmos`)
+# before labeling nodes with `node-role.kubernetes.io/nvme=true`.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-nvme
+provisioner: rancher.io/local-path
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+parameters:
+  nodePath: /mnt/nvme/cosmos

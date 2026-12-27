@@ -1,0 +1,39 @@
+# Phase 0 K3s validation Job: mounts the existing bound local-nvme PVC readOnly: true
+# after phase0-gaiad has been gracefully deleted and confirmed NotFound.
+#
+# Replace IMAGE with your pushed image containing the static CGO_ENABLED=0 phase0-probe binary
+# (or copy /tmp/phase0-probe into a tiny scratch/busybox image).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: phase0-ro-db-probe
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsUser: 1025
+        runAsGroup: 1025
+        runAsNonRoot: true
+      containers:
+        - name: probe
+          image: ghcr.io/defer-labs/phase0-probe:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/phase0-probe"]
+          args:
+            - db-height
+            - --data-dir
+            - /chain/data
+            - --backend
+            - pebbledb
+          volumeMounts:
+            - name: chain-data
+              mountPath: /chain
+              readOnly: true
+      volumes:
+        - name: chain-data
+          persistentVolumeClaim:
+            claimName: phase0-nvme-pvc
+            readOnly: true
