@@ -221,6 +221,44 @@ func TestReadApplicationHeight_MissingKeyFails(t *testing.T) {
 	}
 }
 
+func TestReadApplicationHeight_MissingLockFileFails(t *testing.T) {
+	for _, backend := range []Backend{BackendPebbleDB, BackendGoLevelDB} {
+		t.Run(string(backend), func(t *testing.T) {
+			dataDir := t.TempDir()
+			dbPath := filepath.Join(dataDir, ApplicationDBName)
+			switch backend {
+			case BackendPebbleDB:
+				db, err := pebble.Open(dbPath, &pebble.Options{Logger: noopPebbleLogger{}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Set([]byte(LatestVersionKey), EncodeStdInt64(42), pebble.Sync); err != nil {
+					t.Fatal(err)
+				}
+				_ = db.Close()
+			case BackendGoLevelDB:
+				db, err := leveldb.OpenFile(dbPath, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Put([]byte(LatestVersionKey), EncodeStdInt64(42), nil); err != nil {
+					t.Fatal(err)
+				}
+				_ = db.Close()
+			}
+
+			if err := os.Remove(filepath.Join(dbPath, "LOCK")); err != nil {
+				t.Fatalf("remove LOCK: %v", err)
+			}
+
+			_, err := ReadApplicationHeight(dataDir, backend)
+			if !errors.Is(err, ErrLockFileMissing) {
+				t.Fatalf("expected ErrLockFileMissing when LOCK is absent, got %v", err)
+			}
+		})
+	}
+}
+
 type fileMeta struct {
 	size  int64
 	mtime int64

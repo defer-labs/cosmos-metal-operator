@@ -34,6 +34,10 @@ var (
 	// ErrDatabaseLocked indicates another process currently holds a write lock on the database.
 	ErrDatabaseLocked = errors.New("database is locked by another process")
 
+	// ErrLockFileMissing indicates the backend LOCK file is absent on disk, so writer
+	// exclusion cannot be verified safely on a read-only mount.
+	ErrLockFileMissing = errors.New("database LOCK file missing")
+
 	// ErrLatestVersionNotFound indicates the s/latest key is absent from application.db.
 	ErrLatestVersionNotFound = errors.New("s/latest key not found in application.db")
 
@@ -128,7 +132,7 @@ func readKeyPebbleRO(dbPath string, key []byte) ([]byte, error) {
 	}
 	db, err := pebble.Open(dbPath, opts)
 	if err != nil {
-		if errors.Is(err, ErrDatabaseLocked) {
+		if errors.Is(err, ErrDatabaseLocked) || errors.Is(err, ErrLockFileMissing) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("open pebble read-only %s: %w", dbPath, err)
@@ -154,7 +158,7 @@ func readKeyGoLevelDBRO(dbPath string, key []byte) ([]byte, error) {
 	// if LOCK is absent, which fails with EROFS on a read-only mount.
 	lockPath := filepath.Join(dbPath, "LOCK")
 	if _, err := os.Stat(lockPath); errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("goleveldb LOCK file missing at %s (cannot acquire read-only lock on RO mount)", lockPath)
+		return nil, fmt.Errorf("%w: %s", ErrLockFileMissing, lockPath)
 	}
 
 	db, err := leveldb.OpenFile(dbPath, &opt.Options{
@@ -205,9 +209,7 @@ func (r *readOnlyPebbleFS) Lock(name string) (io.Closer, error) {
 	f, err := os.OpenFile(name, os.O_RDONLY, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			// If LOCK was stripped from an archive on an RO mount, proceed without
-			// creating it; the caller is responsible for guaranteeing no live writer.
-			return io.NopCloser(nil), nil
+			return nil, fmt.Errorf("%w: %s", ErrLockFileMissing, name)
 		}
 		return nil, err
 	}

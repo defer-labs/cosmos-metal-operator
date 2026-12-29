@@ -54,7 +54,7 @@ spec:
             gaiad genesis collect-gentxs --home /chain
             sed -i 's/timeout_commit = "5s"/timeout_commit = "1s"/' /chain/config/config.toml
             sed -i 's|laddr = "tcp://127.0.0.1:26657"|laddr = "tcp://0.0.0.0:26657"|' /chain/config/config.toml
-            sed -i 's/^db_backend = .*/db_backend = "pebbledb"/' /chain/config/config.toml
+            sed -i 's/^db_backend = .*/db_backend = "goleveldb"/' /chain/config/config.toml
             sed -i 's/^app-db-backend = .*/app-db-backend = "pebbledb"/' /chain/config/app.toml
             sed -i 's/^minimum-gas-prices = .*/minimum-gas-prices = "0uatom"/' /chain/config/app.toml
             sed -i 's/"stake"/"uatom"/g' /chain/config/genesis.json
@@ -70,7 +70,7 @@ spec:
         runAsGroup: 1025
         runAsNonRoot: true
       command: ["gaiad"]
-      args: ["start", "--home", "/chain", "--db_backend", "pebbledb"]
+      args: ["start", "--home", "/chain"]
       ports:
         - name: rpc
           containerPort: 26657

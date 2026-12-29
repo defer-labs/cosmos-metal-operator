@@ -64,20 +64,30 @@ type UpgradePlan struct {
 
 // Status queries GET /status.
 func (c *Client) Status(ctx context.Context) (*NodeStatus, error) {
-	var env rpcEnvelope[struct {
-		NodeInfo struct {
+	type statusResult struct {
+		NodeInfo *struct {
 			ID      string `json:"id"`
 			Network string `json:"network"`
 		} `json:"node_info"`
-		SyncInfo struct {
-			LatestBlockHeight string `json:"latest_block_height"`
-			CatchingUp        bool   `json:"catching_up"`
+		SyncInfo *struct {
+			LatestBlockHeight *string `json:"latest_block_height"`
+			CatchingUp        *bool   `json:"catching_up"`
 		} `json:"sync_info"`
-	}]
+	}
+	var env rpcEnvelope[statusResult]
 	if err := c.getJSON(ctx, "/status", &env); err != nil {
 		return nil, err
 	}
-	h, err := parseHeightString(env.Result.SyncInfo.LatestBlockHeight)
+	if env.Result == nil {
+		return nil, fmt.Errorf("malformed /status response: missing result")
+	}
+	if env.Result.NodeInfo == nil || env.Result.SyncInfo == nil {
+		return nil, fmt.Errorf("malformed /status response: missing node_info or sync_info")
+	}
+	if env.Result.SyncInfo.LatestBlockHeight == nil || env.Result.SyncInfo.CatchingUp == nil {
+		return nil, fmt.Errorf("malformed /status response: missing latest_block_height or catching_up")
+	}
+	h, err := parseRequiredHeightString(*env.Result.SyncInfo.LatestBlockHeight)
 	if err != nil {
 		return nil, fmt.Errorf("parse latest_block_height: %w", err)
 	}
@@ -85,30 +95,39 @@ func (c *Client) Status(ctx context.Context) (*NodeStatus, error) {
 		Network:           env.Result.NodeInfo.Network,
 		NodeID:            env.Result.NodeInfo.ID,
 		LatestBlockHeight: h,
-		CatchingUp:        env.Result.SyncInfo.CatchingUp,
+		CatchingUp:        *env.Result.SyncInfo.CatchingUp,
 	}, nil
 }
 
 // ABCIInfo queries GET /abci_info to read the application's committed height.
 func (c *Client) ABCIInfo(ctx context.Context) (*ABCIInfo, error) {
-	var env rpcEnvelope[struct {
-		Response struct {
-			Data             string `json:"data"`
-			Version          string `json:"version"`
-			AppVersion       string `json:"app_version"`
-			LastBlockHeight  string `json:"last_block_height"`
-			LastBlockAppHash string `json:"last_block_app_hash"`
+	type abciInfoResult struct {
+		Response *struct {
+			Data             string  `json:"data"`
+			Version          string  `json:"version"`
+			AppVersion       string  `json:"app_version"`
+			LastBlockHeight  *string `json:"last_block_height"`
+			LastBlockAppHash string  `json:"last_block_app_hash"`
 		} `json:"response"`
-	}]
+	}
+	var env rpcEnvelope[abciInfoResult]
 	if err := c.getJSON(ctx, "/abci_info", &env); err != nil {
 		return nil, err
 	}
-	h, err := parseHeightString(env.Result.Response.LastBlockHeight)
-	if err != nil {
-		return nil, fmt.Errorf("parse abci last_block_height: %w", err)
+	if env.Result == nil || env.Result.Response == nil {
+		return nil, fmt.Errorf("malformed /abci_info response: missing result.response")
+	}
+	var h int64
+	if env.Result.Response.LastBlockHeight != nil && *env.Result.Response.LastBlockHeight != "" {
+		var err error
+		h, err = parseRequiredHeightString(*env.Result.Response.LastBlockHeight)
+		if err != nil {
+			return nil, fmt.Errorf("parse abci last_block_height: %w", err)
+		}
 	}
 	var appVer uint64
 	if env.Result.Response.AppVersion != "" {
+		var err error
 		appVer, err = strconv.ParseUint(env.Result.Response.AppVersion, 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("parse abci app_version: %w", err)
@@ -160,16 +179,20 @@ func (c *Client) abciQuery(ctx context.Context, path string, data []byte) ([]byt
 		q.Set("data", "0x"+hex.EncodeToString(data))
 	}
 
-	var env rpcEnvelope[struct {
-		Response struct {
+	type abciQueryResult struct {
+		Response *struct {
 			Code  uint32 `json:"code"`
 			Log   string `json:"log"`
 			Info  string `json:"info"`
 			Value string `json:"value"`
 		} `json:"response"`
-	}]
+	}
+	var env rpcEnvelope[abciQueryResult]
 	if err := c.getJSON(ctx, "/abci_query?"+q.Encode(), &env); err != nil {
 		return nil, err
+	}
+	if env.Result == nil || env.Result.Response == nil {
+		return nil, fmt.Errorf("malformed /abci_query %s response: missing result.response", path)
 	}
 	resp := env.Result.Response
 	if resp.Code != 0 {
@@ -192,7 +215,7 @@ type rpcEnvelope[T any] struct {
 		Message string `json:"message"`
 		Data    string `json:"data"`
 	} `json:"error,omitempty"`
-	Result T `json:"result"`
+	Result *T `json:"result"`
 }
 
 func (c *Client) getJSON(ctx context.Context, pathAndQuery string, dst any) error {
@@ -231,9 +254,9 @@ func (c *Client) getJSON(ctx context.Context, pathAndQuery string, dst any) erro
 	return nil
 }
 
-func parseHeightString(s string) (int64, error) {
+func parseRequiredHeightString(s string) (int64, error) {
 	if s == "" {
-		return 0, nil
+		return 0, fmt.Errorf("empty height string")
 	}
 	return strconv.ParseInt(s, 10, 64)
 }

@@ -135,12 +135,15 @@ test_ro_backend() {
 
   echo "  -> Files in application.db: $(docker run --rm --user 1025:1025 -v "${dir}/data:/data:ro" "$PROBE_IMAGE" ls /data/application.db | tr '\n' ' ')"
 
-  echo "  -> Verifying :ro probe FAILS with lock conflict while node is running..."
-  if lock_out="$(run_ro_probe "${dir}/data" db-height --data-dir /data --backend "$backend" 2>&1)"; then
-    echo "FAIL: expected lock conflict while node running, but probe succeeded: $lock_out" >&2
+  echo "  -> Verifying :ro probe FAILS with lock conflict (exit code 3) while node is running..."
+  local lock_rc=0
+  local lock_out
+  lock_out="$(run_ro_probe "${dir}/data" db-height --data-dir /data --backend "$backend" 2>&1)" || lock_rc=$?
+  if [ "$lock_rc" -ne 3 ] || ! grep -q "database is locked by another process" <<<"$lock_out"; then
+    echo "FAIL: expected exit code 3 with lock conflict while node running, got rc=${lock_rc}: ${lock_out}" >&2
     exit 1
   fi
-  echo "  -> Confirmed live-writer lock detection: ${lock_out}"
+  echo "  -> Confirmed live-writer lock detection (rc=${lock_rc}): ${lock_out}"
 
   echo "  -> Stopping gaiad gracefully (SIGTERM)..."
   docker stop -t 30 "$cname" >/dev/null

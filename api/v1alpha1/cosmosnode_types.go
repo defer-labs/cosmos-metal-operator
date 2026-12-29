@@ -9,6 +9,7 @@ import (
 type ChainSpec struct {
 	// Genesis chain-id (e.g. "cosmoshub-4").
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="chain.id is immutable"
 	ID string `json:"id"`
 
 	// Binary executable name on $PATH (e.g. "gaiad").
@@ -65,6 +66,7 @@ type FSOwnershipSpec struct {
 type StorageSpec struct {
 	// StorageClassName for K3s local NVMe provisioning (e.g. "local-nvme").
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storageClassName is immutable"
 	StorageClassName string `json:"storageClassName"`
 
 	// Requested PVC size (advisory only on local-path-provisioner).
@@ -76,8 +78,9 @@ type StorageSpec struct {
 
 // CosmosNodeSpec defines the desired state of a CosmosNode.
 type CosmosNodeSpec struct {
-	// Number of RPC node replicas.
+	// Number of RPC node replicas (Phase 1 supports 0 or 1; Phase 2 lifts the upper bound).
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1
 	// +kubebuilder:default=1
 	Replicas int32 `json:"replicas"`
 
@@ -127,7 +130,8 @@ type CosmosNode struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   CosmosNodeSpec   `json:"spec,omitempty"`
+	// +kubebuilder:validation:Required
+	Spec   CosmosNodeSpec   `json:"spec"`
 	Status CosmosNodeStatus `json:"status,omitempty"`
 }
 

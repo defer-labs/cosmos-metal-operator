@@ -88,6 +88,9 @@ spec:
                     description: Genesis chain-id (e.g. "cosmoshub-4").
                     minLength: 1
                     type: string
+                    x-kubernetes-validations:
+                    - message: chain.id is immutable
+                      rule: self == oldSelf
                   image:
                     description: Container image for the chain node (e.g. "ghcr.io/cosmos/gaia:v29.2.1").
                     minLength: 1
@@ -105,8 +108,10 @@ spec:
                 type: object
               replicas:
                 default: 1
-                description: Number of RPC node replicas.
+                description: Number of RPC node replicas (Phase 1 supports 0 or 1;
+                  Phase 2 lifts the upper bound).
                 format: int32
+                maximum: 1
                 minimum: 0
                 type: integer
               storage:
@@ -143,6 +148,9 @@ spec:
                       (e.g. "local-nvme").
                     minLength: 1
                     type: string
+                    x-kubernetes-validations:
+                    - message: storageClassName is immutable
+                      rule: self == oldSelf
                 required:
                 - size
                 - storageClassName
@@ -223,6 +231,8 @@ spec:
                 description: NodePhase summarizes the current lifecycle phase.
                 type: string
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

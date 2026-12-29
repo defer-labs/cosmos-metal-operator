@@ -13,6 +13,9 @@ import (
 	"github.com/defer-labs/cosmos-metal-operator/internal/cosmosdb"
 )
 
+// ExitCodeLocked is returned by `db-height` when the database is locked by an active writer.
+const ExitCodeLocked = 3
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -33,6 +36,9 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		if errors.Is(err, cosmosdb.ErrDatabaseLocked) {
+			os.Exit(ExitCodeLocked)
+		}
 		os.Exit(1)
 	}
 }
