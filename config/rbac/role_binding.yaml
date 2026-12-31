@@ -1,0 +1,16 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cosmos-metal-operator-manager-rolebinding
+  labels:
+    app.kubernetes.io/name: cosmos-metal-operator
+    app.kubernetes.io/component: rbac
+    app.kubernetes.io/managed-by: cosmos-metal-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: manager-role
+subjects:
+  - kind: ServiceAccount
+    name: cosmos-metal-operator-controller-manager
+    namespace: cosmos-metal-operator-system

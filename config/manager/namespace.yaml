@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cosmos-metal-operator-system
+  labels:
+    control-plane: controller-manager
+    app.kubernetes.io/name: cosmos-metal-operator
+    app.kubernetes.io/managed-by: cosmos-metal-operator

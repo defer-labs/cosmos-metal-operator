@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cosmos-metal-operator-controller-manager
+  namespace: cosmos-metal-operator-system
+  labels:
+    control-plane: controller-manager
+    app.kubernetes.io/name: cosmos-metal-operator
+    app.kubernetes.io/component: manager
+    app.kubernetes.io/managed-by: cosmos-metal-operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+      app.kubernetes.io/name: cosmos-metal-operator
+  template:
+    metadata:
+      labels:
+        control-plane: controller-manager
+        app.kubernetes.io/name: cosmos-metal-operator
+        app.kubernetes.io/component: manager
+    spec:
+      serviceAccountName: cosmos-metal-operator-controller-manager
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          image: ghcr.io/defer-labs/cosmos-metal-operator-manager:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/local/bin/manager
+          args:
+            - --leader-elect
+            - --health-probe-bind-address=:8081
+            - --metrics-bind-address=:8080
+            - --helper-image=ghcr.io/defer-labs/cosmos-metal-operator-node-agent:latest
+          ports:
+            - name: metrics
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
