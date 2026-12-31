@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -16,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -24,12 +26,15 @@ import (
 
 	cosmosv1alpha1 "github.com/defer-labs/cosmos-metal-operator/api/v1alpha1"
 	"github.com/defer-labs/cosmos-metal-operator/internal/config"
+	"github.com/defer-labs/cosmos-metal-operator/internal/sidecar"
 )
 
 const (
 	fieldOwner                 = "cosmos-metal-operator"
 	configHashAnnotation       = "cosmos.deferlabs.dev/config-hash"
 	bootstrapHashAnnotation    = "cosmos.deferlabs.dev/bootstrap-hash"
+	defaultChainHome           = "/chain"
+	chainDataVol               = "chain-data"
 	configOverlaysVol          = "config-overlays"
 	configOverlaysMount        = "/etc/cosmos-overlays"
 	chainDefaultsVol           = "chain-defaults"
@@ -38,6 +43,10 @@ const (
 	initContainerChainInit     = "chain-init"
 	initContainerBootstrap     = "bootstrap"
 	initContainerConfigMerge   = "config-merge"
+	containerNode              = "node"
+	containerHealthcheck       = "healthcheck"
+	healthcheckPortName        = "healthcheck"
+	healthcheckPort            = int32(1251)
 	configHashMismatchExitCode = int32(4)
 
 	// DefaultHelperImage is the default container image providing the node-agent helper binary.
@@ -181,7 +190,7 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if node.Spec.Replicas > 1 {
 		msg := fmt.Sprintf("spec.replicas=%d is not supported in Phase 1 (maximum 1)", node.Spec.Replicas)
 		if statusErr := r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonUnsupportedReplicas, msg), nil, nil); statusErr != nil {
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonUnsupportedReplicas, msg), nil, nil, nil); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		return ctrl.Result{}, fmt.Errorf("%w: %s", ErrUnsupportedReplicas, msg)
@@ -196,7 +205,7 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if err != nil {
 			if errors.Is(err, ErrOwnershipConflict) {
 				_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-					readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil)
+					readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil, nil)
 			}
 			return ctrl.Result{}, err
 		}
@@ -205,20 +214,20 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			reason, msg = cosmosv1alpha1.ReasonScalingDown, "Gracefully terminating Pod"
 		}
 		return ctrl.Result{}, r.updateStatus(ctx, &node, phase,
-			readyCondition(node.Generation, metav1.ConditionFalse, reason, msg), nil, nil)
+			readyCondition(node.Generation, metav1.ConditionFalse, reason, msg), nil, nil, nil)
 	}
 
 	// 1. Validate chain.home, bootstrap settings, and render deterministic TOML overlays before touching any resources.
 	chainHome, err := resolveChainHome(node.Spec.Chain.Home)
 	if err != nil {
 		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil)
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil, nil)
 		return ctrl.Result{}, err
 	}
 
 	if err := validateBootstrap(node.Spec.Bootstrap); err != nil {
 		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil)
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil, nil)
 		return ctrl.Result{}, err
 	}
 
@@ -226,18 +235,26 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		wrapped := fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, wrapped.Error()), nil, nil)
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, wrapped.Error()), nil, nil, nil)
 		return ctrl.Result{}, wrapped
+	}
+	if overlays.RPC.Port == healthcheckPort {
+		conflictErr := fmt.Errorf("%w: rpc.laddr port %d conflicts with reserved healthcheck sidecar port %d",
+			ErrInvalidConfig, overlays.RPC.Port, healthcheckPort)
+		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, conflictErr.Error()), nil, nil, nil)
+		return ctrl.Result{}, conflictErr
 	}
 
 	desiredBootstrapHash := bootstrapHash(node.Spec.Bootstrap)
+	requireSynced := resolveRequireSynced(node.Spec.Health)
 
 	// 2. Reconcile the per-ordinal ConfigMap (<name>-0-config): create-only when missing,
 	// typed Server-Side Apply with UID + ResourceVersion preconditions when already owned.
 	if err := r.ensureConfigMap(ctx, &node, instanceName, configMapName, overlays); err != nil {
 		if errors.Is(err, ErrOwnershipConflict) {
 			_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil)
+				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil, nil)
 		}
 		return ctrl.Result{}, err
 	}
@@ -247,23 +264,26 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.ensurePVC(ctx, &node, instanceName); err != nil {
 		if errors.Is(err, ErrOwnershipConflict) {
 			_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil)
+				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil, nil)
 		}
 		return ctrl.Result{}, err
 	}
 
 	// 4. Ensure the node Pod exists alongside the PVC and is owned by this CosmosNode.
-	pod, err := r.ensurePod(ctx, &node, instanceName, configMapName, chainHome, overlays, desiredBootstrapHash)
+	pod, err := r.ensurePod(ctx, &node, instanceName, configMapName, chainHome, overlays, desiredBootstrapHash, requireSynced)
 	if err != nil {
 		if errors.Is(err, ErrOwnershipConflict) {
 			_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil)
+				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil, nil)
 		}
 		return ctrl.Result{}, err
 	}
 
 	cfgCond := evaluatePodConfigCondition(pod, node.Generation, configMapName, overlays.Hash)
 	bootstrapCond := evaluatePodBootstrapCondition(pod, node.Generation, desiredBootstrapHash)
+	uid, gid := resolveFSOwnership(node.Spec.Storage.FSOwnership)
+	desiredHealthcheck := buildHealthcheckContainer(r.helperImage(), chainHome, node.Spec.Chain.ID, overlays.RPC.LocalURL, requireSynced, uid, gid)
+	healthCond := evaluatePodHealthcheckCondition(pod, node.Generation, desiredHealthcheck)
 
 	// Recover an unstarted Pod whose config-merge init container rejected a changed ConfigMap
 	// projection so it cannot loop in Init:CrashLoopBackOff indefinitely.
@@ -276,14 +296,14 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		msg := fmt.Sprintf("Recreating unstarted Pod %s after config-merge rejected stale ConfigMap projection", instanceName)
 		if err := r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseProgressing,
 			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonRecreatingStaleConfigPod, msg),
-			&cfgCond, &bootstrapCond); err != nil {
+			&cfgCond, &bootstrapCond, &healthCond); err != nil {
 			return ctrl.Result{}, err
 		}
 		logger.Info("Deleted Pod stuck on stale config-merge revision", "instance", instanceName)
 		return ctrl.Result{}, nil
 	}
 
-	// 5. Reflect observed Pod readiness, config revision, and bootstrap revision into CosmosNode.Status.
+	// 5. Reflect observed Pod readiness, config, bootstrap, and healthcheck status into CosmosNode.Status.
 	phase := cosmosv1alpha1.PhaseProgressing
 	condStatus := metav1.ConditionFalse
 	reason := cosmosv1alpha1.ReasonPodNotReady
@@ -299,7 +319,7 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	if err := r.updateStatus(ctx, &node, phase,
-		readyCondition(node.Generation, condStatus, reason, msg), &cfgCond, &bootstrapCond); err != nil {
+		readyCondition(node.Generation, condStatus, reason, msg), &cfgCond, &bootstrapCond, &healthCond); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -308,6 +328,7 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		"phase", phase,
 		"configCurrent", cfgCond.Status,
 		"bootstrapCurrent", bootstrapCond.Status,
+		"healthcheckCurrent", healthCond.Status,
 		"configHash", overlays.Hash[:12],
 	)
 	return ctrl.Result{}, nil
@@ -315,7 +336,7 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 func resolveChainHome(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
-		return "/chain", nil
+		return defaultChainHome, nil
 	}
 	if !strings.HasPrefix(raw, "/") {
 		return "", fmt.Errorf("%w: chain.home %q must be an absolute path", ErrInvalidConfig, raw)
@@ -500,6 +521,7 @@ func (r *CosmosNodeReconciler) ensurePod(
 	home string,
 	overlays config.Overlays,
 	desiredBootstrapHash string,
+	requireSynced bool,
 ) (*corev1.Pod, error) {
 	var existing corev1.Pod
 	err := r.Get(ctx, types.NamespacedName{Namespace: node.Namespace, Name: name}, &existing)
@@ -514,35 +536,26 @@ func (r *CosmosNodeReconciler) ensurePod(
 		return nil, err
 	}
 
-	uid := int64(1025)
-	if node.Spec.Storage.FSOwnership.RunAsUser != nil {
-		uid = *node.Spec.Storage.FSOwnership.RunAsUser
-	}
-	gid := int64(1025)
-	if node.Spec.Storage.FSOwnership.RunAsGroup != nil {
-		gid = *node.Spec.Storage.FSOwnership.RunAsGroup
-	}
+	uid, gid := resolveFSOwnership(node.Spec.Storage.FSOwnership)
 	runChown := true
 	if node.Spec.Storage.FSOwnership.ChownInitContainer != nil {
 		runChown = *node.Spec.Storage.FSOwnership.ChownInitContainer
 	}
 
-	nonRoot := true
 	nonRootSC := &corev1.SecurityContext{
-		RunAsUser:    &uid,
-		RunAsGroup:   &gid,
-		RunAsNonRoot: &nonRoot,
+		RunAsUser:    new(uid),
+		RunAsGroup:   new(gid),
+		RunAsNonRoot: new(true),
 	}
 
 	var initContainers []corev1.Container
 	if runChown {
-		rootUID := int64(0)
 		initContainers = append(initContainers, corev1.Container{
 			Name:            initContainerVolumePerms,
 			Image:           "busybox:1.36",
 			Command:         []string{"chown", fmt.Sprintf("%d:%d", uid, gid), home},
-			SecurityContext: &corev1.SecurityContext{RunAsUser: &rootUID},
-			VolumeMounts:    []corev1.VolumeMount{{Name: "chain-data", MountPath: home}},
+			SecurityContext: &corev1.SecurityContext{RunAsUser: new(int64(0))},
+			VolumeMounts:    []corev1.VolumeMount{{Name: chainDataVol, MountPath: home}},
 		})
 	}
 
@@ -559,7 +572,7 @@ func (r *CosmosNodeReconciler) ensurePod(
 		Command:         []string{"sh", "-ec", chainInitScript, "_", node.Spec.Chain.Binary, node.Spec.Chain.ID, name, home, chainDefaultsMount, hasGenesisURL},
 		SecurityContext: nonRootSC.DeepCopy(),
 		VolumeMounts: []corev1.VolumeMount{
-			{Name: "chain-data", MountPath: home},
+			{Name: chainDataVol, MountPath: home},
 			{Name: chainDefaultsVol, MountPath: chainDefaultsMount},
 		},
 	})
@@ -581,7 +594,7 @@ func (r *CosmosNodeReconciler) ensurePod(
 			Command:         []string{"node-agent"},
 			Args:            bootstrapArgs,
 			SecurityContext: nonRootSC.DeepCopy(),
-			VolumeMounts:    []corev1.VolumeMount{{Name: "chain-data", MountPath: home}},
+			VolumeMounts:    []corev1.VolumeMount{{Name: chainDataVol, MountPath: home}},
 		})
 	}
 
@@ -598,7 +611,7 @@ func (r *CosmosNodeReconciler) ensurePod(
 		},
 		SecurityContext: nonRootSC.DeepCopy(),
 		VolumeMounts: []corev1.VolumeMount{
-			{Name: "chain-data", MountPath: home},
+			{Name: chainDataVol, MountPath: home},
 			{Name: chainDefaultsVol, MountPath: chainDefaultsMount, ReadOnly: true},
 			{Name: configOverlaysVol, MountPath: configOverlaysMount, ReadOnly: true},
 		},
@@ -611,7 +624,8 @@ func (r *CosmosNodeReconciler) ensurePod(
 		annotations[bootstrapHashAnnotation] = desiredBootstrapHash
 	}
 
-	gracePeriod := int64(60)
+	healthcheckContainer := buildHealthcheckContainer(r.helperImage(), home, node.Spec.Chain.ID, overlays.RPC.LocalURL, requireSynced, uid, gid)
+
 	pod := &corev1.Pod{
 		Name:        name,
 		Namespace:   node.Namespace,
@@ -619,27 +633,28 @@ func (r *CosmosNodeReconciler) ensurePod(
 		Annotations: annotations,
 		Spec: corev1.PodSpec{
 			NodeSelector:                  node.Spec.NodeSelector,
-			TerminationGracePeriodSeconds: &gracePeriod,
+			TerminationGracePeriodSeconds: new(int64(60)),
 			InitContainers:                initContainers,
 			Containers: []corev1.Container{
 				{
-					Name:            "node",
+					Name:            containerNode,
 					Image:           node.Spec.Chain.Image,
 					Command:         []string{node.Spec.Chain.Binary},
 					Args:            []string{"start", "--home", home},
 					SecurityContext: nonRootSC.DeepCopy(),
 					Ports: []corev1.ContainerPort{
 						{Name: "p2p", ContainerPort: 26656},
-						{Name: "rpc", ContainerPort: 26657},
+						{Name: "rpc", ContainerPort: overlays.RPC.Port},
 					},
 					VolumeMounts: []corev1.VolumeMount{
-						{Name: "chain-data", MountPath: home},
+						{Name: chainDataVol, MountPath: home},
 					},
 				},
+				healthcheckContainer,
 			},
 			Volumes: []corev1.Volume{
 				{
-					Name: "chain-data",
+					Name: chainDataVol,
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 						ClaimName: name,
 					},
@@ -790,12 +805,257 @@ func evaluatePodBootstrapCondition(pod *corev1.Pod, generation int64, desiredHas
 	}
 }
 
+func resolveFSOwnership(fs cosmosv1alpha1.FSOwnershipSpec) (uid, gid int64) {
+	uid = int64(1025)
+	if fs.RunAsUser != nil {
+		uid = *fs.RunAsUser
+	}
+	gid = int64(1025)
+	if fs.RunAsGroup != nil {
+		gid = *fs.RunAsGroup
+	}
+	return uid, gid
+}
+
+func resolveRequireSynced(h *cosmosv1alpha1.HealthSpec) bool {
+	if h == nil || h.RequireSynced == nil {
+		return true
+	}
+	return *h.RequireSynced
+}
+
+func buildHealthcheckContainer(
+	helperImage string,
+	home string,
+	chainID string,
+	rpcURL string,
+	requireSynced bool,
+	uid int64,
+	gid int64,
+) corev1.Container {
+	return corev1.Container{
+		Name:    containerHealthcheck,
+		Image:   helperImage,
+		Command: []string{"node-agent"},
+		Args: []string{
+			"healthcheck",
+			"--listen", fmt.Sprintf(":%d", healthcheckPort),
+			"--rpc-url", rpcURL,
+			"--home", home,
+			"--chain-id", chainID,
+			fmt.Sprintf("--require-synced=%t", requireSynced),
+		},
+		SecurityContext: &corev1.SecurityContext{
+			RunAsUser:                new(uid),
+			RunAsGroup:               new(gid),
+			RunAsNonRoot:             new(true),
+			ReadOnlyRootFilesystem:   new(true),
+			AllowPrivilegeEscalation: new(false),
+		},
+		Ports: []corev1.ContainerPort{
+			{Name: healthcheckPortName, ContainerPort: healthcheckPort},
+		},
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: chainDataVol, MountPath: home, ReadOnly: true},
+		},
+		ReadinessProbe: &corev1.Probe{
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: sidecar.PathReady,
+				Port: intstr.FromString(healthcheckPortName),
+			},
+			InitialDelaySeconds: 5,
+			PeriodSeconds:       5,
+			TimeoutSeconds:      4,
+			FailureThreshold:    2,
+		},
+		LivenessProbe: &corev1.Probe{
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: sidecar.PathLivez,
+				Port: intstr.FromString(healthcheckPortName),
+			},
+			InitialDelaySeconds: 5,
+			PeriodSeconds:       15,
+			TimeoutSeconds:      3,
+			FailureThreshold:    3,
+		},
+	}
+}
+
+func evaluatePodHealthcheckCondition(
+	pod *corev1.Pod,
+	generation int64,
+	desired corev1.Container,
+) metav1.Condition {
+	var sidecar *corev1.Container
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == containerHealthcheck {
+			sidecar = &pod.Spec.Containers[i]
+			break
+		}
+	}
+	if sidecar == nil {
+		return metav1.Condition{
+			Type:               cosmosv1alpha1.ConditionHealthcheckCurrent,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: generation,
+			Reason:             cosmosv1alpha1.ReasonHealthcheckMissing,
+			Message:            fmt.Sprintf("Pod %s is missing healthcheck sidecar container", pod.Name),
+		}
+	}
+
+	if !healthcheckContainerMatches(sidecar, desired) {
+		return metav1.Condition{
+			Type:               cosmosv1alpha1.ConditionHealthcheckCurrent,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: generation,
+			Reason:             cosmosv1alpha1.ReasonHealthcheckPendingRollout,
+			Message:            fmt.Sprintf("Pod %s healthcheck sidecar settings do not match desired spec; recreate Pod to apply", pod.Name),
+		}
+	}
+
+	return metav1.Condition{
+		Type:               cosmosv1alpha1.ConditionHealthcheckCurrent,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: generation,
+		Reason:             cosmosv1alpha1.ReasonHealthcheckUpToDate,
+		Message:            fmt.Sprintf("Pod %s healthcheck sidecar matches desired configuration", pod.Name),
+	}
+}
+
+func healthcheckContainerMatches(actual *corev1.Container, desired corev1.Container) bool {
+	if actual.Image != desired.Image ||
+		!slices.Equal(actual.Command, desired.Command) ||
+		!slices.Equal(actual.Args, desired.Args) {
+		return false
+	}
+
+	if len(desired.VolumeMounts) != 1 || !hasExactReadOnlyMount(actual.VolumeMounts, desired.VolumeMounts[0]) {
+		return false
+	}
+
+	if !hasExactTCPPort(actual.Ports, healthcheckPortName, healthcheckPort) {
+		return false
+	}
+
+	if !httpProbeMatches(actual.ReadinessProbe, desired.ReadinessProbe, actual.Ports) ||
+		!httpProbeMatches(actual.LivenessProbe, desired.LivenessProbe, actual.Ports) {
+		return false
+	}
+
+	if !securityContextIdentityMatches(actual.SecurityContext, desired.SecurityContext) {
+		return false
+	}
+
+	return true
+}
+
+func securityContextIdentityMatches(actual, desired *corev1.SecurityContext) bool {
+	if desired == nil {
+		return true
+	}
+	if actual == nil {
+		return false
+	}
+	return int64PtrEqual(actual.RunAsUser, desired.RunAsUser) &&
+		int64PtrEqual(actual.RunAsGroup, desired.RunAsGroup)
+}
+
+func int64PtrEqual(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func hasExactReadOnlyMount(mounts []corev1.VolumeMount, want corev1.VolumeMount) bool {
+	found := false
+	for _, m := range mounts {
+		if m.Name != want.Name {
+			continue
+		}
+		if m.MountPath != want.MountPath || !m.ReadOnly || m.SubPath != want.SubPath {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func hasExactTCPPort(ports []corev1.ContainerPort, name string, containerPort int32) bool {
+	found := false
+	for _, p := range ports {
+		if p.Name != name {
+			continue
+		}
+		proto := p.Protocol
+		if proto == "" {
+			proto = corev1.ProtocolTCP
+		}
+		if p.ContainerPort != containerPort || proto != corev1.ProtocolTCP {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func httpProbeMatches(actual, desired *corev1.Probe, actualPorts []corev1.ContainerPort) bool {
+	if actual == nil || desired == nil || actual.HTTPGet == nil || desired.HTTPGet == nil {
+		return false
+	}
+
+	aHG, dHG := actual.HTTPGet, desired.HTTPGet
+	aScheme := aHG.Scheme
+	if aScheme == "" {
+		aScheme = corev1.URISchemeHTTP
+	}
+	dScheme := dHG.Scheme
+	if dScheme == "" {
+		dScheme = corev1.URISchemeHTTP
+	}
+	if aScheme != dScheme || aHG.Host != dHG.Host || aHG.Path != dHG.Path {
+		return false
+	}
+
+	actualPort, ok := resolveProbePort(actualPorts, aHG.Port)
+	if !ok || actualPort != healthcheckPort {
+		return false
+	}
+
+	aSuccess := actual.SuccessThreshold
+	if aSuccess == 0 {
+		aSuccess = 1
+	}
+	dSuccess := desired.SuccessThreshold
+	if dSuccess == 0 {
+		dSuccess = 1
+	}
+
+	return actual.InitialDelaySeconds == desired.InitialDelaySeconds &&
+		actual.PeriodSeconds == desired.PeriodSeconds &&
+		actual.TimeoutSeconds == desired.TimeoutSeconds &&
+		actual.FailureThreshold == desired.FailureThreshold &&
+		aSuccess == dSuccess
+}
+
+func resolveProbePort(ports []corev1.ContainerPort, target intstr.IntOrString) (int32, bool) {
+	if target.Type == intstr.Int {
+		return target.IntVal, target.IntVal > 0
+	}
+	for _, p := range ports {
+		if p.Name == target.StrVal && p.ContainerPort > 0 {
+			return p.ContainerPort, true
+		}
+	}
+	return 0, false
+}
+
 func isPodBlockedByConfigHashMismatch(pod *corev1.Pod) bool {
 	if isPodReady(pod) {
 		return false
 	}
 	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name != "node" {
+		if cs.Name != containerNode {
 			continue
 		}
 		if (cs.Started != nil && *cs.Started) || cs.State.Running != nil || cs.State.Terminated != nil {
@@ -850,21 +1110,26 @@ func (r *CosmosNodeReconciler) updateStatus(
 	readyCond metav1.Condition,
 	configCond *metav1.Condition,
 	bootstrapCond *metav1.Condition,
+	healthCond *metav1.Condition,
 ) error {
 	existingReady := meta.FindStatusCondition(node.Status.Conditions, cosmosv1alpha1.ConditionReady)
 	existingCfg := meta.FindStatusCondition(node.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
 	existingBootstrap := meta.FindStatusCondition(node.Status.Conditions, cosmosv1alpha1.ConditionBootstrapCurrent)
+	existingHealth := meta.FindStatusCondition(node.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
 
 	cfgUnchanged := (configCond == nil && existingCfg == nil) ||
 		(configCond != nil && conditionMatches(existingCfg, *configCond))
 	bootstrapUnchanged := (bootstrapCond == nil && existingBootstrap == nil) ||
 		(bootstrapCond != nil && conditionMatches(existingBootstrap, *bootstrapCond))
+	healthUnchanged := (healthCond == nil && existingHealth == nil) ||
+		(healthCond != nil && conditionMatches(existingHealth, *healthCond))
 
 	if node.Status.ObservedGeneration == node.Generation &&
 		node.Status.Phase == phase &&
 		conditionMatches(existingReady, readyCond) &&
 		cfgUnchanged &&
-		bootstrapUnchanged {
+		bootstrapUnchanged &&
+		healthUnchanged {
 		return nil
 	}
 
@@ -880,6 +1145,11 @@ func (r *CosmosNodeReconciler) updateStatus(
 		meta.SetStatusCondition(&node.Status.Conditions, *bootstrapCond)
 	} else {
 		meta.RemoveStatusCondition(&node.Status.Conditions, cosmosv1alpha1.ConditionBootstrapCurrent)
+	}
+	if healthCond != nil {
+		meta.SetStatusCondition(&node.Status.Conditions, *healthCond)
+	} else {
+		meta.RemoveStatusCondition(&node.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
 	}
 	return r.Status().Update(ctx, node)
 }

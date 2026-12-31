@@ -1,10 +1,9 @@
 package comet
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -46,7 +45,7 @@ func TestClient_StatusAndABCIInfo(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, srv.Client())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	st, err := c.Status(ctx)
 	if err != nil {
@@ -92,7 +91,7 @@ func TestClient_CurrentPlanAndAppliedPlan(t *testing.T) {
 		path := r.URL.Query().Get("path")
 		switch path {
 		case `"/cosmos.upgrade.v1beta1.Query/CurrentPlan"`:
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"jsonrpc": "2.0",
 				"result": map[string]any{
 					"response": map[string]any{
@@ -107,7 +106,7 @@ func TestClient_CurrentPlanAndAppliedPlan(t *testing.T) {
 			if r.URL.Query().Get("data") == wantHex {
 				val = base64.StdEncoding.EncodeToString(appliedResp)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.MarshalWrite(w, map[string]any{
 				"jsonrpc": "2.0",
 				"result": map[string]any{
 					"response": map[string]any{
@@ -123,7 +122,7 @@ func TestClient_CurrentPlanAndAppliedPlan(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, srv.Client())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	plan, ok, err := c.CurrentPlan(ctx)
 	if err != nil {
@@ -184,7 +183,7 @@ func TestClient_RejectsMalformedEmptyOrNullResponses(t *testing.T) {
 			defer srv.Close()
 
 			c := NewClient(srv.URL, srv.Client())
-			ctx := context.Background()
+			ctx := t.Context()
 
 			if _, err := c.Status(ctx); err == nil {
 				t.Fatalf("Status(%s): expected error, got nil", body)
@@ -219,7 +218,7 @@ func TestClient_AllowsValidZeroHeightAndEmptyPlan(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, srv.Client())
-	ctx := context.Background()
+	ctx := t.Context()
 
 	st, err := c.Status(ctx)
 	if err != nil || st.LatestBlockHeight != 0 || !st.CatchingUp {

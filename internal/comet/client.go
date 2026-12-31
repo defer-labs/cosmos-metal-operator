@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"math"
@@ -215,7 +215,7 @@ type rpcEnvelope[T any] struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 		Data    string `json:"data"`
-	} `json:"error,omitempty"`
+	} `json:"error,omitzero"`
 	Result *T `json:"result"`
 }
 
@@ -247,7 +247,7 @@ func (c *Client) getJSON(ctx context.Context, pathAndQuery string, dst any) erro
 			Code    int    `json:"code"`
 			Message string `json:"message"`
 			Data    string `json:"data"`
-		} `json:"error,omitempty"`
+		} `json:"error,omitzero"`
 	}
 	if err := json.Unmarshal(body, &errCheck); err == nil && errCheck.Error != nil {
 		return fmt.Errorf("rpc %s error (code=%d): %s (%s)", pathAndQuery, errCheck.Error.Code, errCheck.Error.Message, errCheck.Error.Data)

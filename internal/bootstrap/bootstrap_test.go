@@ -3,7 +3,6 @@ package bootstrap
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -30,7 +29,7 @@ func gzipBytes(t *testing.T, data []byte) []byte {
 }
 
 func TestFetchJSON_GenesisReuseTamperAndRecovery(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	genesisBody := []byte(`{"chain_id":"cosmoshub-4","genesis_time":"2021-02-18T17:00:00Z"}`)
 	genesisGZ := gzipBytes(t, genesisBody)
 	wantSHA := sha256Hex(genesisBody)
@@ -213,7 +212,7 @@ func TestFetchJSON_GenesisReuseTamperAndRecovery(t *testing.T) {
 }
 
 func TestFetchJSON_ChainIDValidationPreservesPreviousGenesis(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	goodGenesis := []byte(`{"chain_id":"cosmoshub-4"}`)
 	wrongChainGenesis := []byte(`{"chain_id":"other-chain-1"}`)
 	missingChainGenesis := []byte(`{"genesis_time":"2021-02-18T17:00:00Z"}`)
@@ -288,7 +287,7 @@ func TestFetchJSON_ChainIDValidationPreservesPreviousGenesis(t *testing.T) {
 }
 
 func TestFetchJSON_AddrbookIfMissing(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	addrbookBody := []byte(`{"key":"abc","addrs":[]}`)
 
 	var hits atomic.Int32
@@ -329,7 +328,7 @@ func TestFetchJSON_AddrbookIfMissing(t *testing.T) {
 }
 
 func TestFetchJSON_IndependentRawAndDecodedLimitsAcrossEncodings(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	tinyJSON := []byte(`{}`)
 	tinyGZ := gzipBytes(t, tinyJSON) // ~22 bytes compressed -> 2 bytes decoded
 
@@ -432,7 +431,7 @@ func TestFetchJSON_IndependentRawAndDecodedLimitsAcrossEncodings(t *testing.T) {
 }
 
 func TestFetchJSON_InputAndHTTPErrors(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/404":

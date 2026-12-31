@@ -51,6 +51,8 @@ linters:
               desc: "Weak hash; use crypto/sha256."
             - pkg: "sigs.k8s.io/controller-runtime/pkg/scheme"
               desc: "Deprecated; use k8s.io/apimachinery/pkg/runtime.NewSchemeBuilder."
+            - pkg: "encoding/json$"
+              desc: "Use encoding/json/v2 (and encoding/json/jsontext) instead of legacy encoding/json."
 
         api_lightweight:
           files:
@@ -107,6 +109,7 @@ linters:
           files:
             - "**/cmd/node-agent/**"
             - "**/internal/bootstrap/**"
+            - "**/internal/sidecar/**"
             - "!$test"
           deny:
             - pkg: "sigs.k8s.io/controller-runtime"
@@ -137,6 +140,8 @@ linters:
           msg: "Mutating process-wide environment variables is forbidden; pass configuration explicitly."
         - pattern: ^client\.GracePeriodSeconds$
           msg: "Do not override Pod terminationGracePeriodSeconds on Delete (prevents accidental zero-grace force deletes)."
+        - pattern: ^net\.ParseIP$
+          msg: "Use net/netip.ParseAddr and Unmap() instead of net.ParseIP."
 
   exclusions:
     generated: strict
