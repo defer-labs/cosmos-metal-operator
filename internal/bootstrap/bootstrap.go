@@ -6,7 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -198,10 +199,10 @@ func FetchJSON(ctx context.Context, opts FetchOptions) (FetchResult, error) {
 	}
 
 	if opts.MarkerPath != "" {
-		markerBytes, err := json.MarshalIndent(fetchMarker{
+		markerBytes, err := json.Marshal(fetchMarker{
 			URL:    opts.URL,
 			SHA256: actualSHA,
-		}, "", "  ")
+		}, jsontext.WithIndent("  "))
 		if err != nil {
 			return FetchResult{}, fmt.Errorf("encode marker %s: %w", opts.MarkerPath, err)
 		}
@@ -363,14 +364,14 @@ func gunzipBounded(data []byte, maxBytes int64) ([]byte, error) {
 
 func isValidJSONObject(data []byte) bool {
 	trimmed := bytes.TrimSpace(data)
-	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed)
+	return len(trimmed) > 0 && trimmed[0] == '{' && jsontext.Value(trimmed).IsValid()
 }
 
 func validateChainID(data []byte, expectedChainID string) error {
 	var header struct {
 		ChainID *string `json:"chain_id"`
 	}
-	if err := json.Unmarshal(data, &header); err != nil {
+	if err := json.Unmarshal(data, &header, jsontext.AllowDuplicateNames(true)); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidJSON, err)
 	}
 	if header.ChainID == nil || strings.TrimSpace(*header.ChainID) == "" {
@@ -471,7 +472,7 @@ func readMarker(markerPath string) (fetchMarker, error) {
 		return fetchMarker{}, err
 	}
 	var m fetchMarker
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := json.Unmarshal(data, &m, json.RejectUnknownMembers(true)); err != nil {
 		return fetchMarker{}, err
 	}
 	return m, nil

@@ -76,7 +76,7 @@ func newFakeClient(t *testing.T, objs ...client.Object) (client.Client, *runtime
 }
 
 func TestCosmosNodeReconciler_CreatesConfigMapPVCAndPod(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(1)
 	c, scheme := newFakeClient(t, node)
 
@@ -147,6 +147,19 @@ func TestCosmosNodeReconciler_CreatesConfigMapPVCAndPod(t *testing.T) {
 	if pod.Spec.InitContainers[2].Image != DefaultHelperImage {
 		t.Fatalf("config-merge image = %q, want %q", pod.Spec.InitContainers[2].Image, DefaultHelperImage)
 	}
+	if len(pod.Spec.Containers) != 2 || pod.Spec.Containers[0].Name != containerNode || pod.Spec.Containers[1].Name != containerHealthcheck {
+		t.Fatalf("expected [node, healthcheck] containers, got %+v", pod.Spec.Containers)
+	}
+	hc := pod.Spec.Containers[1]
+	if hc.Image != DefaultHelperImage || len(hc.VolumeMounts) != 1 || !hc.VolumeMounts[0].ReadOnly || hc.VolumeMounts[0].MountPath != "/chain" {
+		t.Fatalf("unexpected healthcheck sidecar spec: %+v", hc)
+	}
+	if hc.ReadinessProbe == nil || hc.ReadinessProbe.HTTPGet == nil || hc.ReadinessProbe.HTTPGet.Path != "/ready" {
+		t.Fatalf("expected /ready readiness probe on healthcheck sidecar, got %+v", hc.ReadinessProbe)
+	}
+	if hc.LivenessProbe == nil || hc.LivenessProbe.HTTPGet == nil || hc.LivenessProbe.HTTPGet.Path != "/livez" {
+		t.Fatalf("expected /livez liveness probe on healthcheck sidecar, got %+v", hc.LivenessProbe)
+	}
 
 	var updated cosmosv1alpha1.CosmosNode
 	if err := c.Get(ctx, req.NamespacedName, &updated); err != nil {
@@ -158,6 +171,10 @@ func TestCosmosNodeReconciler_CreatesConfigMapPVCAndPod(t *testing.T) {
 	cfgCond := meta.FindStatusCondition(updated.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
 	if cfgCond == nil || cfgCond.Status != metav1.ConditionTrue || cfgCond.Reason != cosmosv1alpha1.ReasonConfigUpToDate {
 		t.Fatalf("expected ConfigCurrent=True (ConfigUpToDate), got %+v", cfgCond)
+	}
+	hcCond := meta.FindStatusCondition(updated.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
+	if hcCond == nil || hcCond.Status != metav1.ConditionTrue || hcCond.Reason != cosmosv1alpha1.ReasonHealthcheckUpToDate {
+		t.Fatalf("expected HealthcheckCurrent=True (HealthcheckUpToDate), got %+v", hcCond)
 	}
 
 	// 2. Simulate kubelet marking Pod Ready, then Reconcile again -> Phase=Ready + ConfigCurrent=True.
@@ -183,7 +200,7 @@ func TestCosmosNodeReconciler_CreatesConfigMapPVCAndPod(t *testing.T) {
 }
 
 func TestCosmosNodeReconciler_TerminatingParentCreatesNothing(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	now := metav1.NewTime(time.Now())
 	node := sampleCosmosNode(1)
 	node.Finalizers = []string{"cosmos.deferlabs.dev/test-hold"}
@@ -221,7 +238,6 @@ func TestCosmosNodeReconciler_TerminatingParentCreatesNothing(t *testing.T) {
 }
 
 func TestCosmosNodeReconciler_RejectsConflictingPVC(t *testing.T) {
-	isController := true
 	cases := []struct {
 		name      string
 		ownerRefs []metav1.OwnerReference
@@ -234,14 +250,14 @@ func TestCosmosNodeReconciler_RejectsConflictingPVC(t *testing.T) {
 				Kind:       "CosmosNode",
 				Name:       "cosmos-hub",
 				UID:        types.UID("previous-uid-9999"),
-				Controller: &isController,
+				Controller: new(true),
 			}},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			node := sampleCosmosNode(1)
 			foreignPVC := &corev1.PersistentVolumeClaim{
 				Name:            "cosmos-hub-0",
@@ -279,7 +295,6 @@ func TestCosmosNodeReconciler_RejectsConflictingPVC(t *testing.T) {
 }
 
 func TestCosmosNodeReconciler_RejectsConflictingPod(t *testing.T) {
-	isController := true
 	cases := []struct {
 		name      string
 		ownerRefs []metav1.OwnerReference
@@ -292,14 +307,14 @@ func TestCosmosNodeReconciler_RejectsConflictingPod(t *testing.T) {
 				Kind:       "CosmosNode",
 				Name:       "cosmos-hub",
 				UID:        types.UID("previous-uid-9999"),
-				Controller: &isController,
+				Controller: new(true),
 			}},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			node := sampleCosmosNode(1)
 			foreignPod := &corev1.Pod{
 				Name:            "cosmos-hub-0",
@@ -331,7 +346,7 @@ func TestCosmosNodeReconciler_RejectsConflictingPod(t *testing.T) {
 }
 
 func TestCosmosNodeReconciler_ScaleToZeroDeletesPodAndRetainsPVC(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(1)
 	c, scheme := newFakeClient(t, node)
 	reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
@@ -395,7 +410,7 @@ func TestCosmosNodeReconciler_ScaleToZeroDeletesPodAndRetainsPVC(t *testing.T) {
 }
 
 func TestCosmosNodeReconciler_RejectsUnsupportedReplicas(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(2)
 	c, scheme := newFakeClient(t, node)
 	reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
@@ -416,10 +431,9 @@ func TestCosmosNodeReconciler_RejectsUnsupportedReplicas(t *testing.T) {
 }
 
 func TestCosmosNodeReconciler_TerminatingPodIsNotReady(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(1)
 	now := metav1.NewTime(time.Now())
-	isController := true
 	terminatingPod := &corev1.Pod{
 		Name:              "cosmos-hub-0",
 		Namespace:         "default",
@@ -431,7 +445,7 @@ func TestCosmosNodeReconciler_TerminatingPodIsNotReady(t *testing.T) {
 			Kind:       "CosmosNode",
 			Name:       node.Name,
 			UID:        node.UID,
-			Controller: &isController,
+			Controller: new(true),
 		}},
 		Status: corev1.PodStatus{
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
@@ -456,10 +470,9 @@ func TestCosmosNodeReconciler_TerminatingPodIsNotReady(t *testing.T) {
 }
 
 func TestCosmosNodeReconciler_ScaleDownEnforcesUIDPrecondition(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	scheme := newTestScheme(t)
 	node := sampleCosmosNode(0)
-	isController := true
 
 	ownedPod := &corev1.Pod{
 		Name:      "cosmos-hub-0",
@@ -470,7 +483,7 @@ func TestCosmosNodeReconciler_ScaleDownEnforcesUIDPrecondition(t *testing.T) {
 			Kind:       "CosmosNode",
 			Name:       node.Name,
 			UID:        node.UID,
-			Controller: &isController,
+			Controller: new(true),
 		}},
 	}
 	replacementForeignPod := &corev1.Pod{
@@ -542,7 +555,7 @@ func TestCosmosNodeReconciler_ScaleDownEnforcesUIDPrecondition(t *testing.T) {
 }
 
 func TestCosmosNodeReconciler_ConfigMapSSAPreservesAnnotationsAndTracksPendingRevision(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(1)
 	c, scheme := newFakeClient(t, node)
 	reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
@@ -638,9 +651,8 @@ func TestCosmosNodeReconciler_ConfigMapSSAPreservesAnnotationsAndTracksPendingRe
 }
 
 func TestCosmosNodeReconciler_OlderPodWithoutProjectionReportsConfigMountMissing(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(1)
-	isController := true
 	legacyPod := &corev1.Pod{
 		Name:      "cosmos-hub-0",
 		Namespace: "default",
@@ -650,7 +662,7 @@ func TestCosmosNodeReconciler_OlderPodWithoutProjectionReportsConfigMountMissing
 			Kind:       "CosmosNode",
 			Name:       node.Name,
 			UID:        node.UID,
-			Controller: &isController,
+			Controller: new(true),
 		}},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "node", Image: node.Spec.Chain.Image}},
@@ -676,10 +688,14 @@ func TestCosmosNodeReconciler_OlderPodWithoutProjectionReportsConfigMountMissing
 	if cfgCond == nil || cfgCond.Status != metav1.ConditionFalse || cfgCond.Reason != cosmosv1alpha1.ReasonConfigMountMissing {
 		t.Fatalf("expected ConfigCurrent=False (ConfigMountMissing) for pre-1B Pod, got %+v", cfgCond)
 	}
+	hcCond := meta.FindStatusCondition(updated.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
+	if hcCond == nil || hcCond.Status != metav1.ConditionFalse || hcCond.Reason != cosmosv1alpha1.ReasonHealthcheckMissing {
+		t.Fatalf("expected HealthcheckCurrent=False (HealthcheckMissing) for legacy Pod, got %+v", hcCond)
+	}
 }
 
 func TestCosmosNodeReconciler_ConfigMapCreateRaceDoesNotAdoptForeignObject(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	scheme := newTestScheme(t)
 	node := sampleCosmosNode(1)
 
@@ -747,10 +763,9 @@ func TestCosmosNodeReconciler_ConfigMapCreateRaceDoesNotAdoptForeignObject(t *te
 }
 
 func TestCosmosNodeReconciler_ConfigMapReplaceRaceEnforcesUIDAndRVPrecondition(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	scheme := newTestScheme(t)
 	node := sampleCosmosNode(1)
-	isController := true
 
 	ownedCM := &corev1.ConfigMap{
 		Name:            "cosmos-hub-0-config",
@@ -762,7 +777,7 @@ func TestCosmosNodeReconciler_ConfigMapReplaceRaceEnforcesUIDAndRVPrecondition(t
 			Kind:       "CosmosNode",
 			Name:       node.Name,
 			UID:        node.UID,
-			Controller: &isController,
+			Controller: new(true),
 		}},
 		Data: map[string]string{config.ConfigOverlayKey: "old = true\n"},
 	}
@@ -851,10 +866,9 @@ func TestCosmosNodeReconciler_ConfigMapReplaceRaceEnforcesUIDAndRVPrecondition(t
 }
 
 func TestCosmosNodeReconciler_SkipsApplyingToTerminatingConfigMap(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(1)
 	now := metav1.NewTime(time.Now())
-	isController := true
 	terminatingCM := &corev1.ConfigMap{
 		Name:              "cosmos-hub-0-config",
 		Namespace:         "default",
@@ -866,7 +880,7 @@ func TestCosmosNodeReconciler_SkipsApplyingToTerminatingConfigMap(t *testing.T) 
 			Kind:       "CosmosNode",
 			Name:       node.Name,
 			UID:        node.UID,
-			Controller: &isController,
+			Controller: new(true),
 		}},
 	}
 
@@ -881,7 +895,6 @@ func TestCosmosNodeReconciler_SkipsApplyingToTerminatingConfigMap(t *testing.T) 
 }
 
 func TestCosmosNodeReconciler_RejectsConflictingConfigMap(t *testing.T) {
-	isController := true
 	cases := []struct {
 		name      string
 		ownerRefs []metav1.OwnerReference
@@ -894,14 +907,14 @@ func TestCosmosNodeReconciler_RejectsConflictingConfigMap(t *testing.T) {
 				Kind:       "CosmosNode",
 				Name:       "cosmos-hub",
 				UID:        types.UID("previous-uid-9999"),
-				Controller: &isController,
+				Controller: new(true),
 			}},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			node := sampleCosmosNode(1)
 			foreignCM := &corev1.ConfigMap{
 				Name:            "cosmos-hub-0-config",
@@ -954,7 +967,7 @@ func TestCosmosNodeReconciler_ChainHomeValidationAndCustomHomeMount(t *testing.T
 	}
 	for _, home := range invalidHomes {
 		t.Run("invalid_"+home, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			node := sampleCosmosNode(1)
 			node.Spec.Chain.Home = home
 			c, scheme := newFakeClient(t, node)
@@ -981,7 +994,7 @@ func TestCosmosNodeReconciler_ChainHomeValidationAndCustomHomeMount(t *testing.T
 	}
 
 	t.Run("valid_custom_home_with_space", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		node := sampleCosmosNode(1)
 		node.Spec.Chain.Home = "/var/lib/chain data/"
 		wantOverlays, err := config.RenderOverlays(node.Spec.Chain)
@@ -1054,7 +1067,7 @@ func TestCosmosNodeReconciler_ChainHomeValidationAndCustomHomeMount(t *testing.T
 
 func TestCosmosNodeReconciler_BootstrapInitPipelineAndValidation(t *testing.T) {
 	t.Run("wires_ordered_init_pipeline_with_bootstrap_and_custom_helper_image", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		node := sampleCosmosNode(1)
 		sha := strings.Repeat("AB", 32)
 		node.Spec.Bootstrap = &cosmosv1alpha1.BootstrapSpec{
@@ -1159,7 +1172,7 @@ func TestCosmosNodeReconciler_BootstrapInitPipelineAndValidation(t *testing.T) {
 
 		for _, tc := range invalidSpecs {
 			t.Run(tc.name, func(t *testing.T) {
-				ctx := context.Background()
+				ctx := t.Context()
 				node := sampleCosmosNode(1)
 				node.Spec.Bootstrap = tc.spec
 				c, scheme := newFakeClient(t, node)
@@ -1194,7 +1207,7 @@ func TestCosmosNodeReconciler_BootstrapEditsSurfacedOnReadyAndWaitingPods(t *tes
 			name = "ready_pod"
 		}
 		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			node := sampleCosmosNode(1)
 			node.Spec.Bootstrap = &cosmosv1alpha1.BootstrapSpec{
 				GenesisURL: "https://snapshots.example.com/v1/genesis.json",
@@ -1278,7 +1291,7 @@ func TestCosmosNodeReconciler_BootstrapEditsSurfacedOnReadyAndWaitingPods(t *tes
 }
 
 func TestCosmosNodeReconciler_RecoversStaleConfigMergeMismatchPod(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(1)
 	c, scheme := newFakeClient(t, node)
 	reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
@@ -1359,7 +1372,7 @@ func TestCosmosNodeReconciler_RecoversStaleConfigMergeMismatchPod(t *testing.T) 
 }
 
 func TestChainInitScript_HandlesInterruptionRestartAndLegacyPopulatedHome(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	runScript := func(t *testing.T, binPath, homeDir, defaultsDir string, hasGenesisURL bool) ([]byte, error) {
 		t.Helper()
@@ -1793,8 +1806,340 @@ func TestGeneratedCRD_CELValidationRulesAreASCIIAndWellFormed(t *testing.T) {
 	}
 }
 
+func TestCosmosNodeReconciler_HealthcheckSidecarSpecAndDriftTracking(t *testing.T) {
+	ctx := t.Context()
+	node := sampleCosmosNode(1)
+	node.Spec.Health = &cosmosv1alpha1.HealthSpec{RequireSynced: new(false)}
+	c, scheme := newFakeClient(t, node)
+	reconciler := &CosmosNodeReconciler{
+		Client:      c,
+		Scheme:      scheme,
+		HelperImage: "registry.internal/node-agent:v0.2.0",
+	}
+	req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+	// 1. Initial reconcile attaches healthcheck sidecar with --require-synced=false and RO chain-data mount.
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("initial reconcile: %v", err)
+	}
+
+	var pod corev1.Pod
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if len(pod.Spec.Containers) != 2 {
+		t.Fatalf("expected 2 containers, got %d", len(pod.Spec.Containers))
+	}
+	hc := pod.Spec.Containers[1]
+	if hc.Name != containerHealthcheck || hc.Image != "registry.internal/node-agent:v0.2.0" {
+		t.Fatalf("unexpected healthcheck container: name=%q image=%q", hc.Name, hc.Image)
+	}
+	if hc.SecurityContext == nil || hc.SecurityContext.ReadOnlyRootFilesystem == nil || !*hc.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatalf("expected ReadOnlyRootFilesystem=true on healthcheck sidecar: %+v", hc.SecurityContext)
+	}
+	wantArgs := []string{
+		"healthcheck",
+		"--listen", ":1251",
+		"--rpc-url", "http://127.0.0.1:26657",
+		"--home", "/chain",
+		"--chain-id", "cosmoshub-4",
+		"--require-synced=false",
+	}
+	if len(hc.Args) != len(wantArgs) {
+		t.Fatalf("healthcheck args mismatch:\ngot:  %q\nwant: %q", hc.Args, wantArgs)
+	}
+	for i := range wantArgs {
+		if hc.Args[i] != wantArgs[i] {
+			t.Fatalf("healthcheck arg[%d] = %q, want %q", i, hc.Args[i], wantArgs[i])
+		}
+	}
+
+	// Mark Pod Ready and populate Kubernetes API-server defaults on ports & probes -> MUST stay HealthcheckUpToDate!
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	if err := c.Status().Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Spec.Containers[1].Ports[0].Protocol = corev1.ProtocolTCP
+	pod.Spec.Containers[1].ReadinessProbe.HTTPGet.Scheme = corev1.URISchemeHTTP
+	pod.Spec.Containers[1].ReadinessProbe.SuccessThreshold = 1
+	pod.Spec.Containers[1].LivenessProbe.HTTPGet.Scheme = corev1.URISchemeHTTP
+	pod.Spec.Containers[1].LivenessProbe.SuccessThreshold = 1
+	if err := c.Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile with defaulted Pod: %v", err)
+	}
+	var current cosmosv1alpha1.CosmosNode
+	if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	hcCond := meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
+	if hcCond == nil || hcCond.Status != metav1.ConditionTrue || hcCond.Reason != cosmosv1alpha1.ReasonHealthcheckUpToDate {
+		t.Fatalf("expected HealthcheckCurrent=True on K8s-defaulted Pod, got %+v", hcCond)
+	}
+
+	// Single-field mutations on the sidecar container MUST each report HealthcheckPendingRollout.
+	mutations := []struct {
+		name   string
+		mutate func(hc *corev1.Container)
+	}{
+		{
+			name:   "named_port_mismatch_1252",
+			mutate: func(hc *corev1.Container) { hc.Ports[0].ContainerPort = 1252 },
+		},
+		{
+			name:   "missing_liveness_probe",
+			mutate: func(hc *corev1.Container) { hc.LivenessProbe = nil },
+		},
+		{
+			name:   "wrong_command",
+			mutate: func(hc *corev1.Container) { hc.Command = []string{"other-bin"} },
+		},
+		{
+			name:   "changed_listen_endpoint",
+			mutate: func(hc *corev1.Container) { hc.Args[2] = ":1252" },
+		},
+		{
+			name:   "changed_rpc_url_endpoint",
+			mutate: func(hc *corev1.Container) { hc.Args[4] = "http://127.0.0.1:28657" },
+		},
+		{
+			name:   "conflicting_trailing_require_synced_flag",
+			mutate: func(hc *corev1.Container) { hc.Args = append(hc.Args, "--require-synced=true") },
+		},
+		{
+			name:   "writable_chain_data_mount",
+			mutate: func(hc *corev1.Container) { hc.VolumeMounts[0].ReadOnly = false },
+		},
+		{
+			name:   "missing_security_context",
+			mutate: func(hc *corev1.Container) { hc.SecurityContext = nil },
+		},
+	}
+
+	for _, tc := range mutations {
+		t.Run("detects_"+tc.name, func(t *testing.T) {
+			mutatedPod := pod.DeepCopy()
+			tc.mutate(&mutatedPod.Spec.Containers[1])
+			mc, ms := newFakeClient(t, current.DeepCopy(), mutatedPod)
+			mr := &CosmosNodeReconciler{
+				Client:      mc,
+				Scheme:      ms,
+				HelperImage: reconciler.HelperImage,
+			}
+			if _, err := mr.Reconcile(ctx, req); err != nil {
+				t.Fatalf("reconcile mutated pod (%s): %v", tc.name, err)
+			}
+			var gotNode cosmosv1alpha1.CosmosNode
+			if err := mc.Get(ctx, req.NamespacedName, &gotNode); err != nil {
+				t.Fatal(err)
+			}
+			cond := meta.FindStatusCondition(gotNode.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != cosmosv1alpha1.ReasonHealthcheckPendingRollout {
+				t.Fatalf("%s: expected HealthcheckCurrent=False (HealthcheckPendingRollout), got %+v", tc.name, cond)
+			}
+		})
+	}
+
+	// Toggle spec.health.requireSynced -> true on live node -> HealthcheckPendingRollout until recreated.
+	current.Spec.Health = &cosmosv1alpha1.HealthSpec{RequireSynced: new(true)}
+	current.Generation = 2
+	if err := c.Update(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile after health edit: %v", err)
+	}
+	if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	hcCond = meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
+	if hcCond == nil || hcCond.Status != metav1.ConditionFalse || hcCond.Reason != cosmosv1alpha1.ReasonHealthcheckPendingRollout {
+		t.Fatalf("expected HealthcheckCurrent=False (HealthcheckPendingRollout), got %+v", hcCond)
+	}
+
+	// Recreate Pod -> HealthcheckCurrent returns to True (HealthcheckUpToDate).
+	if err := c.Delete(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("recreate reconcile: %v", err)
+	}
+	if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	hcCond = meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
+	if hcCond == nil || hcCond.Status != metav1.ConditionTrue || hcCond.Reason != cosmosv1alpha1.ReasonHealthcheckUpToDate {
+		t.Fatalf("expected HealthcheckCurrent=True after Pod recreation, got %+v", hcCond)
+	}
+
+	// Edit fsOwnership UID/GID (1025 -> 2050) -> HealthcheckPendingRollout until Pod is recreated with 2050:2050.
+	current.Spec.Storage.FSOwnership.RunAsUser = new(int64(2050))
+	current.Spec.Storage.FSOwnership.RunAsGroup = new(int64(2050))
+	current.Generation = 3
+	if err := c.Update(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("reconcile after fsOwnership edit: %v", err)
+	}
+	if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	hcCond = meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
+	if hcCond == nil || hcCond.Status != metav1.ConditionFalse || hcCond.Reason != cosmosv1alpha1.ReasonHealthcheckPendingRollout {
+		t.Fatalf("expected HealthcheckCurrent=False (HealthcheckPendingRollout) after UID/GID edit, got %+v", hcCond)
+	}
+
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("recreate reconcile with updated UID/GID: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+		t.Fatal(err)
+	}
+	recreatedSC := pod.Spec.Containers[1].SecurityContext
+	if recreatedSC == nil || recreatedSC.RunAsUser == nil || *recreatedSC.RunAsUser != 2050 ||
+		recreatedSC.RunAsGroup == nil || *recreatedSC.RunAsGroup != 2050 {
+		t.Fatalf("expected recreated sidecar UID/GID 2050:2050, got %+v", recreatedSC)
+	}
+	if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	hcCond = meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionHealthcheckCurrent)
+	if hcCond == nil || hcCond.Status != metav1.ConditionTrue || hcCond.Reason != cosmosv1alpha1.ReasonHealthcheckUpToDate {
+		t.Fatalf("expected HealthcheckCurrent=True after UID/GID recreation, got %+v", hcCond)
+	}
+}
+
+func TestCosmosNodeReconciler_CustomRPCListenerPropagationAndRejection(t *testing.T) {
+	t.Run("custom_rpc_port_propagates_to_node_port_and_sidecar", func(t *testing.T) {
+		ctx := t.Context()
+		node := sampleCosmosNode(1)
+		node.Spec.Chain.ConfigTOMLOverrides = "[rpc]\nladdr = \"tcp://0.0.0.0:28657\"\n"
+		c, scheme := newFakeClient(t, node)
+		reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
+		req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+		if _, err := reconciler.Reconcile(ctx, req); err != nil {
+			t.Fatalf("reconcile custom RPC port: %v", err)
+		}
+
+		var pod corev1.Pod
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+			t.Fatal(err)
+		}
+		if pod.Spec.Containers[0].Ports[1].Name != "rpc" || pod.Spec.Containers[0].Ports[1].ContainerPort != 28657 {
+			t.Fatalf("expected node rpc port 28657, got %+v", pod.Spec.Containers[0].Ports)
+		}
+		if !hasFlagValue(pod.Spec.Containers[1].Args, "--rpc-url", "http://127.0.0.1:28657") {
+			t.Fatalf("expected sidecar --rpc-url http://127.0.0.1:28657, got %q", pod.Spec.Containers[1].Args)
+		}
+	})
+
+	t.Run("non_conflicting_rpc_override_keeps_default_26657", func(t *testing.T) {
+		ctx := t.Context()
+		node := sampleCosmosNode(1)
+		node.Spec.Chain.ConfigTOMLOverrides = "[rpc]\nmax_open_connections = 900\n"
+		c, scheme := newFakeClient(t, node)
+		reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
+		req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+		if _, err := reconciler.Reconcile(ctx, req); err != nil {
+			t.Fatalf("reconcile non-conflicting RPC override: %v", err)
+		}
+
+		var pod corev1.Pod
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+			t.Fatal(err)
+		}
+		if pod.Spec.Containers[0].Ports[1].ContainerPort != 26657 {
+			t.Fatalf("expected default node rpc port 26657, got %+v", pod.Spec.Containers[0].Ports)
+		}
+		if !hasFlagValue(pod.Spec.Containers[1].Args, "--rpc-url", "http://127.0.0.1:26657") {
+			t.Fatalf("expected default sidecar --rpc-url http://127.0.0.1:26657, got %q", pod.Spec.Containers[1].Args)
+		}
+	})
+
+	t.Run("disabled_rpc_listener_fails_before_creating_resources", func(t *testing.T) {
+		ctx := t.Context()
+		node := sampleCosmosNode(1)
+		node.Spec.Chain.ConfigTOMLOverrides = "[rpc]\nladdr = \"\"\n"
+		c, scheme := newFakeClient(t, node)
+		reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
+		req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+		_, err := reconciler.Reconcile(ctx, req)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for disabled rpc.laddr, got %v", err)
+		}
+		var cms corev1.ConfigMapList
+		if err := c.List(ctx, &cms); err != nil {
+			t.Fatal(err)
+		}
+		var pods corev1.PodList
+		if err := c.List(ctx, &pods); err != nil {
+			t.Fatal(err)
+		}
+		if len(cms.Items) != 0 || len(pods.Items) != 0 {
+			t.Fatalf("expected 0 child resources on disabled rpc.laddr, got cms=%d pods=%d", len(cms.Items), len(pods.Items))
+		}
+	})
+
+	for _, laddr := range []string{"tcp://0.0.0.0:1251", "tcp://127.0.0.1:1251", "tcp://[::1]:1251"} {
+		t.Run("sidecar_port_conflict_"+laddr, func(t *testing.T) {
+			ctx := t.Context()
+			node := sampleCosmosNode(1)
+			node.Spec.Chain.ConfigTOMLOverrides = "[rpc]\nladdr = \"" + laddr + "\"\n"
+			c, scheme := newFakeClient(t, node)
+			reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
+			req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+			_, err := reconciler.Reconcile(ctx, req)
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("laddr=%q: expected ErrInvalidConfig, got %v", laddr, err)
+			}
+			if !strings.Contains(err.Error(), "1251") {
+				t.Fatalf("laddr=%q: expected conflicting port 1251 in error message, got %q", laddr, err.Error())
+			}
+
+			var cms corev1.ConfigMapList
+			if err := c.List(ctx, &cms); err != nil {
+				t.Fatal(err)
+			}
+			var pvcs corev1.PersistentVolumeClaimList
+			if err := c.List(ctx, &pvcs); err != nil {
+				t.Fatal(err)
+			}
+			var pods corev1.PodList
+			if err := c.List(ctx, &pods); err != nil {
+				t.Fatal(err)
+			}
+			if len(cms.Items) != 0 || len(pvcs.Items) != 0 || len(pods.Items) != 0 {
+				t.Fatalf("laddr=%q: expected 0 child resources on port conflict, got cms=%d pvcs=%d pods=%d",
+					laddr, len(cms.Items), len(pvcs.Items), len(pods.Items))
+			}
+
+			var updated cosmosv1alpha1.CosmosNode
+			if err := c.Get(ctx, req.NamespacedName, &updated); err != nil {
+				t.Fatal(err)
+			}
+			if updated.Status.Phase != cosmosv1alpha1.PhaseError {
+				t.Fatalf("laddr=%q: expected Phase=Error, got %q", laddr, updated.Status.Phase)
+			}
+		})
+	}
+}
+
 func TestCosmosNodeReconciler_InvalidTOMLFailsCleanly(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	node := sampleCosmosNode(1)
 	node.Spec.Chain.ConfigTOMLOverrides = "not = [valid toml"
 	c, scheme := newFakeClient(t, node)

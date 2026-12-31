@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -17,11 +20,18 @@ const (
 	AppOverlayKey    = "app-overlay.toml"
 )
 
-// Overlays holds the rendered TOML overlay files and their deterministic content hash.
+// RPCEndpoint describes the effective CometBFT RPC listener derived from config-overlay.toml.
+type RPCEndpoint struct {
+	Port     int32
+	LocalURL string
+}
+
+// Overlays holds the rendered TOML overlay files, effective RPC endpoint, and deterministic content hash.
 type Overlays struct {
 	ConfigTOML string
 	AppTOML    string
 	Hash       string
+	RPC        RPCEndpoint
 }
 
 // RenderOverlays builds deterministic config-overlay.toml and app-overlay.toml
@@ -56,6 +66,10 @@ func RenderOverlays(chain cosmosv1alpha1.ChainSpec) (Overlays, error) {
 	if err != nil {
 		return Overlays{}, fmt.Errorf("render %s: %w", ConfigOverlayKey, err)
 	}
+	rpcEndpoint, err := extractRPCEndpoint(configBase)
+	if err != nil {
+		return Overlays{}, fmt.Errorf("validate %s rpc.laddr: %w", ConfigOverlayKey, err)
+	}
 	appBytes, err := mergeMapWithTOML(appBase, chain.AppTOMLOverrides)
 	if err != nil {
 		return Overlays{}, fmt.Errorf("render %s: %w", AppOverlayKey, err)
@@ -65,6 +79,59 @@ func RenderOverlays(chain cosmosv1alpha1.ChainSpec) (Overlays, error) {
 		ConfigTOML: string(configBytes),
 		AppTOML:    string(appBytes),
 		Hash:       HashOverlays(configBytes, appBytes),
+		RPC:        rpcEndpoint,
+	}, nil
+}
+
+func extractRPCEndpoint(cfg map[string]any) (RPCEndpoint, error) {
+	rpcTable, ok := cfg["rpc"].(map[string]any)
+	if !ok {
+		return RPCEndpoint{}, errors.New("[rpc] section must be a TOML table")
+	}
+	rawLaddr, ok := rpcTable["laddr"].(string)
+	if !ok {
+		return RPCEndpoint{}, errors.New("rpc.laddr must be a string")
+	}
+	laddr := strings.TrimSpace(rawLaddr)
+	if laddr == "" {
+		return RPCEndpoint{}, errors.New("rpc.laddr must not be empty; CometBFT RPC is required for healthcheck")
+	}
+
+	u, err := url.Parse(laddr)
+	if err != nil {
+		return RPCEndpoint{}, fmt.Errorf("parse %q: %w", rawLaddr, err)
+	}
+	if u.Scheme != "tcp" {
+		return RPCEndpoint{}, fmt.Errorf("rpc.laddr %q must use tcp:// scheme", rawLaddr)
+	}
+	if u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return RPCEndpoint{}, fmt.Errorf("rpc.laddr %q must be tcp://host:port without path or query", rawLaddr)
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		return RPCEndpoint{}, fmt.Errorf("rpc.laddr %q must specify an explicit TCP port", rawLaddr)
+	}
+	portNum, err := strconv.ParseInt(portStr, 10, 32)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return RPCEndpoint{}, fmt.Errorf("rpc.laddr %q has invalid TCP port %q", rawLaddr, portStr)
+	}
+
+	host := u.Hostname()
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+
+	hostPort := fmt.Sprintf("%s:%d", host, portNum)
+	if strings.Contains(host, ":") {
+		hostPort = fmt.Sprintf("[%s]:%d", host, portNum)
+	}
+
+	return RPCEndpoint{
+		Port:     int32(portNum),
+		LocalURL: "http://" + hostPort,
 	}, nil
 }
 

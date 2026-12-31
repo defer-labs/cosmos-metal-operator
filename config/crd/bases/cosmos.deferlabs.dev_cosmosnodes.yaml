@@ -136,6 +136,16 @@ spec:
                 - id
                 - image
                 type: object
+              health:
+                description: Optional healthcheck sidecar settings.
+                properties:
+                  requireSynced:
+                    default: true
+                    description: |-
+                      Require the node to be caught up (not catching_up and at least 1 committed block)
+                      before the healthcheck sidecar reports /ready as 200 OK.
+                    type: boolean
+                type: object
               nodeSelector:
                 additionalProperties:
                   type: string

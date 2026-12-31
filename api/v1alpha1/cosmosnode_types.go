@@ -97,6 +97,15 @@ type BootstrapSpec struct {
 	AddrbookURL string `json:"addrbookURL,omitempty"`
 }
 
+// HealthSpec configures the in-Pod healthcheck sidecar and Pod readiness gating.
+type HealthSpec struct {
+	// Require the node to be caught up (not catching_up and at least 1 committed block)
+	// before the healthcheck sidecar reports /ready as 200 OK.
+	// +kubebuilder:default=true
+	// +optional
+	RequireSynced *bool `json:"requireSynced,omitempty"`
+}
+
 // CosmosNodeSpec defines the desired state of a CosmosNode.
 type CosmosNodeSpec struct {
 	// Number of RPC node replicas (Phase 1 supports 0 or 1; Phase 2 lifts the upper bound).
@@ -111,6 +120,10 @@ type CosmosNodeSpec struct {
 	// Optional bootstrap artifact sources (genesis.json and addrbook.json).
 	// +optional
 	Bootstrap *BootstrapSpec `json:"bootstrap,omitempty"`
+
+	// Optional healthcheck sidecar settings.
+	// +optional
+	Health *HealthSpec `json:"health,omitempty"`
 
 	// Optional nodeSelector to target NVMe-equipped hosts (never use nodeName).
 	// +optional
@@ -129,27 +142,31 @@ const (
 
 // Condition types reported in CosmosNodeStatus.Conditions.
 const (
-	ConditionReady            = "Ready"
-	ConditionConfigCurrent    = "ConfigCurrent"
-	ConditionBootstrapCurrent = "BootstrapCurrent"
+	ConditionReady              = "Ready"
+	ConditionConfigCurrent      = "ConfigCurrent"
+	ConditionBootstrapCurrent   = "BootstrapCurrent"
+	ConditionHealthcheckCurrent = "HealthcheckCurrent"
 )
 
 // Condition reasons reported in CosmosNodeStatus.Conditions.
 const (
-	ReasonUnsupportedReplicas      = "UnsupportedReplicas"
-	ReasonOwnershipConflict        = "OwnershipConflict"
-	ReasonInvalidConfig            = "InvalidConfig"
-	ReasonScaledToZero             = "ScaledToZero"
-	ReasonScalingDown              = "ScalingDown"
-	ReasonPodNotReady              = "PodNotReady"
-	ReasonPodTerminating           = "PodTerminating"
-	ReasonPodReady                 = "PodReady"
-	ReasonRecreatingStaleConfigPod = "RecreatingStaleConfigPod"
-	ReasonConfigMountMissing       = "ConfigMountMissing"
-	ReasonConfigPendingRollout     = "ConfigPendingRollout"
-	ReasonConfigUpToDate           = "ConfigUpToDate"
-	ReasonBootstrapPendingRollout  = "BootstrapPendingRollout"
-	ReasonBootstrapUpToDate        = "BootstrapUpToDate"
+	ReasonUnsupportedReplicas       = "UnsupportedReplicas"
+	ReasonOwnershipConflict         = "OwnershipConflict"
+	ReasonInvalidConfig             = "InvalidConfig"
+	ReasonScaledToZero              = "ScaledToZero"
+	ReasonScalingDown               = "ScalingDown"
+	ReasonPodNotReady               = "PodNotReady"
+	ReasonPodTerminating            = "PodTerminating"
+	ReasonPodReady                  = "PodReady"
+	ReasonRecreatingStaleConfigPod  = "RecreatingStaleConfigPod"
+	ReasonConfigMountMissing        = "ConfigMountMissing"
+	ReasonConfigPendingRollout      = "ConfigPendingRollout"
+	ReasonConfigUpToDate            = "ConfigUpToDate"
+	ReasonBootstrapPendingRollout   = "BootstrapPendingRollout"
+	ReasonBootstrapUpToDate         = "BootstrapUpToDate"
+	ReasonHealthcheckMissing        = "HealthcheckMissing"
+	ReasonHealthcheckPendingRollout = "HealthcheckPendingRollout"
+	ReasonHealthcheckUpToDate       = "HealthcheckUpToDate"
 )
 
 // CosmosNodeStatus defines the observed state of a CosmosNode.

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/defer-labs/cosmos-metal-operator/internal/bootstrap"
+	"github.com/defer-labs/cosmos-metal-operator/internal/sidecar"
 )
 
 // ExitCodeConfigHashMismatch is returned by config-merge when the mounted ConfigMap overlays
@@ -41,7 +44,7 @@ func exitCodeForError(err error) int {
 
 func run(ctx context.Context, args []string, logger *slog.Logger) error {
 	if len(args) == 0 {
-		return errors.New("subcommand required: bootstrap | config-merge")
+		return errors.New("subcommand required: bootstrap | config-merge | healthcheck")
 	}
 
 	switch args[0] {
@@ -49,8 +52,10 @@ func run(ctx context.Context, args []string, logger *slog.Logger) error {
 		return runBootstrap(ctx, args[1:], logger)
 	case "config-merge":
 		return runConfigMerge(args[1:], logger)
+	case "healthcheck":
+		return runHealthcheck(ctx, args[1:], logger)
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected bootstrap or config-merge)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected bootstrap, config-merge, or healthcheck)", args[0])
 	}
 }
 
@@ -79,6 +84,9 @@ func runBootstrap(ctx context.Context, args []string, logger *slog.Logger) error
 
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse bootstrap flags: %w", err)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 	if strings.TrimSpace(home) == "" {
 		return errors.New("--home is required")
@@ -152,6 +160,9 @@ func runConfigMerge(args []string, logger *slog.Logger) error {
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse config-merge flags: %w", err)
 	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
 	if err := bootstrap.MergeConfigDir(defaultsDir, overlayDir, targetDir, expectedHash); err != nil {
 		return fmt.Errorf("config-merge: %w", err)
 	}
@@ -161,4 +172,95 @@ func runConfigMerge(args []string, logger *slog.Logger) error {
 		"targetDir", targetDir,
 	)
 	return nil
+}
+
+func runHealthcheck(ctx context.Context, args []string, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var (
+		listenAddr    string
+		rpcURL        string
+		home          string
+		chainID       string
+		requireSynced bool
+		rpcTimeout    time.Duration
+	)
+	fs.StringVar(&listenAddr, "listen", sidecar.DefaultListenAddr, "TCP address to listen on (e.g. :1251).")
+	fs.StringVar(&rpcURL, "rpc-url", sidecar.DefaultRPCURL, "Local CometBFT RPC endpoint URL.")
+	fs.StringVar(&home, "home", "", "Read-only mounted chain home directory (e.g. /chain).")
+	fs.StringVar(&chainID, "chain-id", "", "Optional expected CometBFT network chain_id.")
+	fs.BoolVar(&requireSynced, "require-synced", true, "Require catching_up=false and committed height > 0 for /ready.")
+	fs.DurationVar(&rpcTimeout, "rpc-timeout", sidecar.DefaultRPCTimeout, "Total timeout budget shared across the local CometBFT /status and /abci_info calls per /ready check.")
+
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("parse healthcheck flags: %w", err)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
+	}
+	if strings.TrimSpace(listenAddr) == "" {
+		return errors.New("--listen is required")
+	}
+	if strings.TrimSpace(home) == "" {
+		return errors.New("--home is required")
+	}
+	if err := bootstrap.ValidateURL(rpcURL); err != nil {
+		return fmt.Errorf("invalid --rpc-url: %w", err)
+	}
+	if rpcTimeout <= 0 {
+		return errors.New("--rpc-timeout must be positive")
+	}
+
+	sidecarSrv, err := sidecar.NewServer(sidecar.Config{
+		HomeDir:         home,
+		RPCURL:          rpcURL,
+		ExpectedChainID: chainID,
+		RequireSynced:   requireSynced,
+		RPCTimeout:      rpcTimeout,
+		Logger:          logger,
+	})
+	if err != nil {
+		return fmt.Errorf("configure healthcheck sidecar: %w", err)
+	}
+
+	lc := &net.ListenConfig{}
+	ln, err := lc.Listen(ctx, "tcp", listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", listenAddr, err)
+	}
+
+	return serveHealthcheck(ctx, ln, sidecarSrv.Handler(), logger)
+}
+
+func serveHealthcheck(ctx context.Context, ln net.Listener, handler http.Handler, logger *slog.Logger) error {
+	httpSrv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("healthcheck sidecar listening", "addr", ln.Addr().String())
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			return fmt.Errorf("shutdown healthcheck server: %w", err)
+		}
+		return <-errCh
+	}
 }
