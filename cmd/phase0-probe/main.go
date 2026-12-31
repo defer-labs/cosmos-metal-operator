@@ -113,15 +113,19 @@ func runRPCProbe(args []string) error {
 	if err != nil {
 		return fmt.Errorf("abci_info: %w", err)
 	}
-	plan, err := client.CurrentPlan(ctx)
+	plan, hasPlan, err := client.CurrentPlan(ctx)
 	if err != nil {
 		return fmt.Errorf("current_plan: %w", err)
 	}
 
+	var currentPlan any
+	if hasPlan {
+		currentPlan = plan
+	}
 	out := map[string]any{
 		"status":       status,
 		"abci_info":    abci,
-		"current_plan": plan,
+		"current_plan": currentPlan,
 	}
 	if *appliedPlan != "" {
 		appliedHeight, err := client.AppliedPlan(ctx, *appliedPlan)

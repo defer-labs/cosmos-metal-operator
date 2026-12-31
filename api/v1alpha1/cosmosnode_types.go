@@ -17,7 +17,9 @@ type ChainSpec struct {
 	Binary string `json:"binary"`
 
 	// Chain home directory mounted inside the container (e.g. "/chain").
+	// Must be an absolute non-root path that does not overlap /etc/cosmos-overlays.
 	// +kubebuilder:default="/chain"
+	// +kubebuilder:validation:XValidation:rule="self == '' || (self.startsWith('/') && self != '/' && self != '/etc' && self != '/etc/cosmos-overlays' && !self.startsWith('/etc/cosmos-overlays/'))",message="chain.home must be an absolute non-root path that does not overlap /etc/cosmos-overlays"
 	// +optional
 	Home string `json:"home,omitempty"`
 

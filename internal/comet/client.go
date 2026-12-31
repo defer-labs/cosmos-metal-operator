@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -143,14 +144,14 @@ func (c *Client) ABCIInfo(ctx context.Context) (*ABCIInfo, error) {
 }
 
 // CurrentPlan queries /abci_query for cosmos.upgrade.v1beta1.Query/CurrentPlan.
-// Returns (nil, nil) when no upgrade plan is currently scheduled.
-func (c *Client) CurrentPlan(ctx context.Context) (*UpgradePlan, error) {
+// Returns (zero, false, nil) when no upgrade plan is currently scheduled.
+func (c *Client) CurrentPlan(ctx context.Context) (UpgradePlan, bool, error) {
 	val, err := c.abciQuery(ctx, queryCurrentPlanPath, nil)
 	if err != nil {
-		return nil, err
+		return UpgradePlan{}, false, err
 	}
 	if len(val) == 0 {
-		return nil, nil
+		return UpgradePlan{}, false, nil
 	}
 	return decodeCurrentPlanResponse(val)
 }
@@ -227,7 +228,7 @@ func (c *Client) getJSON(ctx context.Context, pathAndQuery string, dst any) erro
 	if err != nil {
 		return fmt.Errorf("rpc GET %s: %w", pathAndQuery, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
@@ -283,6 +284,9 @@ func decodeAppliedPlanResponse(b []byte) (int64, error) {
 			if m < 0 {
 				return 0, protowire.ParseError(m)
 			}
+			if v > math.MaxInt64 {
+				return 0, fmt.Errorf("applied plan height overflows int64: %d", v)
+			}
 			height = int64(v)
 			b = b[m:]
 			continue
@@ -297,19 +301,19 @@ func decodeAppliedPlanResponse(b []byte) (int64, error) {
 }
 
 // decodeCurrentPlanResponse decodes cosmos.upgrade.v1beta1.QueryCurrentPlanResponse { Plan plan = 1; }.
-func decodeCurrentPlanResponse(b []byte) (*UpgradePlan, error) {
+func decodeCurrentPlanResponse(b []byte) (UpgradePlan, bool, error) {
 	var planBytes []byte
 	var found bool
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return nil, protowire.ParseError(n)
+			return UpgradePlan{}, false, protowire.ParseError(n)
 		}
 		b = b[n:]
 		if num == 1 && typ == protowire.BytesType {
 			v, m := protowire.ConsumeBytes(b)
 			if m < 0 {
-				return nil, protowire.ParseError(m)
+				return UpgradePlan{}, false, protowire.ParseError(m)
 			}
 			planBytes = v
 			found = true
@@ -318,57 +322,60 @@ func decodeCurrentPlanResponse(b []byte) (*UpgradePlan, error) {
 		}
 		m := protowire.ConsumeFieldValue(num, typ, b)
 		if m < 0 {
-			return nil, protowire.ParseError(m)
+			return UpgradePlan{}, false, protowire.ParseError(m)
 		}
 		b = b[m:]
 	}
 	if !found || len(planBytes) == 0 {
-		return nil, nil
+		return UpgradePlan{}, false, nil
 	}
 	return decodePlan(planBytes)
 }
 
 // decodePlan decodes cosmos.upgrade.v1beta1.Plan { string name = 1; int64 height = 3; string info = 4; }.
-func decodePlan(b []byte) (*UpgradePlan, error) {
+func decodePlan(b []byte) (UpgradePlan, bool, error) {
 	var p UpgradePlan
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return nil, protowire.ParseError(n)
+			return UpgradePlan{}, false, protowire.ParseError(n)
 		}
 		b = b[n:]
 		switch {
 		case num == 1 && typ == protowire.BytesType:
 			v, m := protowire.ConsumeString(b)
 			if m < 0 {
-				return nil, protowire.ParseError(m)
+				return UpgradePlan{}, false, protowire.ParseError(m)
 			}
 			p.Name = v
 			b = b[m:]
 		case num == 3 && typ == protowire.VarintType:
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
-				return nil, protowire.ParseError(m)
+				return UpgradePlan{}, false, protowire.ParseError(m)
+			}
+			if v > math.MaxInt64 {
+				return UpgradePlan{}, false, fmt.Errorf("upgrade plan height overflows int64: %d", v)
 			}
 			p.Height = int64(v)
 			b = b[m:]
 		case num == 4 && typ == protowire.BytesType:
 			v, m := protowire.ConsumeString(b)
 			if m < 0 {
-				return nil, protowire.ParseError(m)
+				return UpgradePlan{}, false, protowire.ParseError(m)
 			}
 			p.Info = v
 			b = b[m:]
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, b)
 			if m < 0 {
-				return nil, protowire.ParseError(m)
+				return UpgradePlan{}, false, protowire.ParseError(m)
 			}
 			b = b[m:]
 		}
 	}
 	if p.Name == "" && p.Height == 0 {
-		return nil, nil
+		return UpgradePlan{}, false, nil
 	}
-	return &p, nil
+	return p, true, nil
 }

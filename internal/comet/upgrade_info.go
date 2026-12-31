@@ -19,27 +19,32 @@ type UpgradeInfo struct {
 	Info   string `json:"info,omitempty"`
 }
 
-// ReadUpgradeInfo opens <dataDir>/upgrade-info.json strictly read-only and decodes it.
-// Returns os.ErrNotExist (wrapped) if the file does not exist.
+// ReadUpgradeInfo opens <dataDir>/upgrade-info.json strictly read-only via os.OpenRoot
+// and decodes it. Returns os.ErrNotExist (wrapped) if the file does not exist.
 func ReadUpgradeInfo(dataDir string) (*UpgradeInfo, error) {
-	path := filepath.Join(dataDir, UpgradeInfoFilename)
-	f, err := os.OpenFile(path, os.O_RDONLY, 0)
+	root, err := os.OpenRoot(dataDir)
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
+		return nil, fmt.Errorf("open data dir %s: %w", dataDir, err)
 	}
-	defer f.Close()
+	defer func() { _ = root.Close() }()
+
+	f, err := root.Open(UpgradeInfoFilename)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", filepath.Join(dataDir, UpgradeInfoFilename), err)
+	}
+	defer func() { _ = f.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
+		return nil, fmt.Errorf("read %s: %w", filepath.Join(dataDir, UpgradeInfoFilename), err)
 	}
 
 	var info UpgradeInfo
 	if err := json.Unmarshal(raw, &info); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse %s: %w", filepath.Join(dataDir, UpgradeInfoFilename), err)
 	}
 	if info.Name == "" || info.Height <= 0 {
-		return nil, fmt.Errorf("invalid %s: missing name or positive height", path)
+		return nil, fmt.Errorf("invalid %s: missing name or positive height", filepath.Join(dataDir, UpgradeInfoFilename))
 	}
 	return &info, nil
 }

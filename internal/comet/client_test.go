@@ -125,12 +125,12 @@ func TestClient_CurrentPlanAndAppliedPlan(t *testing.T) {
 	c := NewClient(srv.URL, srv.Client())
 	ctx := context.Background()
 
-	plan, err := c.CurrentPlan(ctx)
+	plan, ok, err := c.CurrentPlan(ctx)
 	if err != nil {
 		t.Fatalf("CurrentPlan: %v", err)
 	}
-	if plan == nil || plan.Name != "v3" || plan.Height != 8500000 {
-		t.Fatalf("unexpected plan: %+v", plan)
+	if !ok || plan.Name != "v3" || plan.Height != 8500000 {
+		t.Fatalf("unexpected plan: ok=%v plan=%+v", ok, plan)
 	}
 
 	h, err := c.AppliedPlan(ctx, "v3")
@@ -192,7 +192,7 @@ func TestClient_RejectsMalformedEmptyOrNullResponses(t *testing.T) {
 			if _, err := c.ABCIInfo(ctx); err == nil {
 				t.Fatalf("ABCIInfo(%s): expected error, got nil", body)
 			}
-			if _, err := c.CurrentPlan(ctx); err == nil {
+			if _, _, err := c.CurrentPlan(ctx); err == nil {
 				t.Fatalf("CurrentPlan(%s): expected error, got nil", body)
 			}
 			if _, err := c.AppliedPlan(ctx, "v3"); err == nil {
@@ -229,9 +229,9 @@ func TestClient_AllowsValidZeroHeightAndEmptyPlan(t *testing.T) {
 	if err != nil || info.LastBlockHeight != 0 {
 		t.Fatalf("ABCIInfo zero height failed: info=%+v err=%v", info, err)
 	}
-	plan, err := c.CurrentPlan(ctx)
-	if err != nil || plan != nil {
-		t.Fatalf("CurrentPlan empty failed: plan=%+v err=%v", plan, err)
+	plan, ok, err := c.CurrentPlan(ctx)
+	if err != nil || ok {
+		t.Fatalf("CurrentPlan empty failed: ok=%v plan=%+v err=%v", ok, plan, err)
 	}
 	applied, err := c.AppliedPlan(ctx, "v3")
 	if err != nil || applied != 0 {
