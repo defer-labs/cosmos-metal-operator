@@ -17,9 +17,9 @@ type ChainSpec struct {
 	Binary string `json:"binary"`
 
 	// Chain home directory mounted inside the container (e.g. "/chain").
-	// Must be an absolute non-root path that does not overlap /etc/cosmos-overlays.
+	// Must be an absolute non-root path that does not overlap /etc/cosmos-overlays or /tmp/chain-defaults.
 	// +kubebuilder:default="/chain"
-	// +kubebuilder:validation:XValidation:rule="self == '' || (self.startsWith('/') && self != '/' && self != '/etc' && self != '/etc/cosmos-overlays' && !self.startsWith('/etc/cosmos-overlays/'))",message="chain.home must be an absolute non-root path that does not overlap /etc/cosmos-overlays"
+	// +kubebuilder:validation:XValidation:rule="size(self) == 0 || (self.startsWith('/') && self != '/' && self != '/etc' && self != '/etc/' && self != '/etc/cosmos-overlays' && !self.startsWith('/etc/cosmos-overlays/') && self != '/tmp' && self != '/tmp/' && self != '/tmp/chain-defaults' && !self.startsWith('/tmp/chain-defaults/'))",message="chain.home must be an absolute non-root path that does not overlap /etc/cosmos-overlays or /tmp/chain-defaults"
 	// +optional
 	Home string `json:"home,omitempty"`
 
@@ -78,6 +78,25 @@ type StorageSpec struct {
 	FSOwnership FSOwnershipSpec `json:"fsOwnership,omitempty"`
 }
 
+// BootstrapSpec configures initial chain artifact downloads (genesis and address book).
+// +kubebuilder:validation:XValidation:rule="!has(self.genesisSHA256) || size(self.genesisSHA256) == 0 || (has(self.genesisURL) && size(self.genesisURL) > 0)",message="bootstrap.genesisSHA256 requires bootstrap.genesisURL"
+type BootstrapSpec struct {
+	// HTTP(S) URL to download genesis.json (supports plain .json or gzipped .json.gz).
+	// +kubebuilder:validation:XValidation:rule="size(self) == 0 || self.startsWith('https://') || self.startsWith('http://')",message="bootstrap.genesisURL must start with http:// or https://"
+	// +optional
+	GenesisURL string `json:"genesisURL,omitempty"`
+
+	// Optional expected 64-character hex SHA-256 digest of the decoded genesis.json content.
+	// +kubebuilder:validation:Pattern=`^([0-9a-fA-F]{64})?$`
+	// +optional
+	GenesisSHA256 string `json:"genesisSHA256,omitempty"`
+
+	// HTTP(S) URL to download addrbook.json when missing (supports plain .json or gzipped .json.gz).
+	// +kubebuilder:validation:XValidation:rule="size(self) == 0 || self.startsWith('https://') || self.startsWith('http://')",message="bootstrap.addrbookURL must start with http:// or https://"
+	// +optional
+	AddrbookURL string `json:"addrbookURL,omitempty"`
+}
+
 // CosmosNodeSpec defines the desired state of a CosmosNode.
 type CosmosNodeSpec struct {
 	// Number of RPC node replicas (Phase 1 supports 0 or 1; Phase 2 lifts the upper bound).
@@ -88,6 +107,10 @@ type CosmosNodeSpec struct {
 
 	Chain   ChainSpec   `json:"chain"`
 	Storage StorageSpec `json:"storage"`
+
+	// Optional bootstrap artifact sources (genesis.json and addrbook.json).
+	// +optional
+	Bootstrap *BootstrapSpec `json:"bootstrap,omitempty"`
 
 	// Optional nodeSelector to target NVMe-equipped hosts (never use nodeName).
 	// +optional
@@ -102,6 +125,31 @@ const (
 	PhaseProgressing NodePhase = "Progressing"
 	PhaseReady       NodePhase = "Ready"
 	PhaseError       NodePhase = "Error"
+)
+
+// Condition types reported in CosmosNodeStatus.Conditions.
+const (
+	ConditionReady            = "Ready"
+	ConditionConfigCurrent    = "ConfigCurrent"
+	ConditionBootstrapCurrent = "BootstrapCurrent"
+)
+
+// Condition reasons reported in CosmosNodeStatus.Conditions.
+const (
+	ReasonUnsupportedReplicas      = "UnsupportedReplicas"
+	ReasonOwnershipConflict        = "OwnershipConflict"
+	ReasonInvalidConfig            = "InvalidConfig"
+	ReasonScaledToZero             = "ScaledToZero"
+	ReasonScalingDown              = "ScalingDown"
+	ReasonPodNotReady              = "PodNotReady"
+	ReasonPodTerminating           = "PodTerminating"
+	ReasonPodReady                 = "PodReady"
+	ReasonRecreatingStaleConfigPod = "RecreatingStaleConfigPod"
+	ReasonConfigMountMissing       = "ConfigMountMissing"
+	ReasonConfigPendingRollout     = "ConfigPendingRollout"
+	ReasonConfigUpToDate           = "ConfigUpToDate"
+	ReasonBootstrapPendingRollout  = "BootstrapPendingRollout"
+	ReasonBootstrapUpToDate        = "BootstrapUpToDate"
 )
 
 // CosmosNodeStatus defines the observed state of a CosmosNode.

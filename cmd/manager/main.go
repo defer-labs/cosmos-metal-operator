@@ -27,10 +27,12 @@ func main() {
 	var (
 		metricsAddr          string
 		probeAddr            string
+		helperImage          string
 		enableLeaderElection bool
 	)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address for Prometheus metrics (0 to disable).")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address for /healthz and /readyz probes.")
+	flag.StringVar(&helperImage, "helper-image", controller.DefaultHelperImage, "Container image providing the node-agent helper binary for bootstrap and config-merge init containers.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for HA deployments.")
 
 	zapOpts := zap.Options{Development: true}
@@ -53,8 +55,9 @@ func main() {
 	}
 
 	if err := (&controller.CosmosNodeReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:      mgr.GetClient(),
+		Scheme:      mgr.GetScheme(),
+		HelperImage: helperImage,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "CosmosNode")
 		os.Exit(1)

@@ -103,6 +103,27 @@ linters:
             - pkg: "os/exec"
               desc: "TOML config rendering and merging must not execute subprocesses."
 
+        node_agent_lightweight:
+          files:
+            - "**/cmd/node-agent/**"
+            - "**/internal/bootstrap/**"
+            - "!$test"
+          deny:
+            - pkg: "sigs.k8s.io/controller-runtime"
+              desc: "In-Pod node-agent helper must stay lightweight and free of Kubernetes client/controller dependencies."
+            - pkg: "k8s.io/client-go"
+              desc: "In-Pod node-agent helper must stay lightweight and free of Kubernetes client dependencies."
+            - pkg: "github.com/defer-labs/cosmos-metal-operator/internal/cosmosdb"
+              desc: "In-Pod node-agent helper must not link offline database inspection packages."
+            - pkg: "github.com/cockroachdb/pebble"
+              desc: "In-Pod node-agent helper must not link embedded database engines."
+            - pkg: "github.com/syndtr/goleveldb"
+              desc: "In-Pod node-agent helper must not link embedded database engines."
+            - pkg: "github.com/cosmos/cosmos-db"
+              desc: "In-Pod node-agent helper must not link embedded database engines."
+            - pkg: "os/exec"
+              desc: "In-Pod node-agent helper must not execute subprocesses."
+
     forbidigo:
       analyze-types: true
       forbid:

@@ -97,10 +97,12 @@ def step_test():
 def step_build():
     return go_step("build", go_image, [
         "CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o bin/manager ./cmd/manager",
+        "CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o bin/node-agent ./cmd/node-agent",
         "CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o bin/phase0-probe ./cmd/phase0-probe",
-        "sha256sum bin/manager bin/phase0-probe > /tmp/first.sha256",
-        "rm -f bin/manager bin/phase0-probe",
+        "sha256sum bin/manager bin/node-agent bin/phase0-probe > /tmp/first.sha256",
+        "rm -f bin/manager bin/node-agent bin/phase0-probe",
         "CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o bin/manager ./cmd/manager",
+        "CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o bin/node-agent ./cmd/node-agent",
         "CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o bin/phase0-probe ./cmd/phase0-probe",
         "sha256sum -c /tmp/first.sha256",
     ], ["vet", "lint", "test"])

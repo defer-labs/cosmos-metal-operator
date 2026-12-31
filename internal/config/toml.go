@@ -61,6 +61,16 @@ func RenderOverlays(chain cosmosv1alpha1.ChainSpec) (Overlays, error) {
 		return Overlays{}, fmt.Errorf("render %s: %w", AppOverlayKey, err)
 	}
 
+	return Overlays{
+		ConfigTOML: string(configBytes),
+		AppTOML:    string(appBytes),
+		Hash:       HashOverlays(configBytes, appBytes),
+	}, nil
+}
+
+// HashOverlays computes the deterministic SHA-256 content hash for a pair of rendered
+// config-overlay.toml and app-overlay.toml documents.
+func HashOverlays(configBytes, appBytes []byte) string {
 	sum := sha256.New()
 	sum.Write([]byte(ConfigOverlayKey))
 	sum.Write([]byte{0})
@@ -69,12 +79,7 @@ func RenderOverlays(chain cosmosv1alpha1.ChainSpec) (Overlays, error) {
 	sum.Write([]byte(AppOverlayKey))
 	sum.Write([]byte{0})
 	sum.Write(appBytes)
-
-	return Overlays{
-		ConfigTOML: string(configBytes),
-		AppTOML:    string(appBytes),
-		Hash:       hex.EncodeToString(sum.Sum(nil)),
-	}, nil
+	return hex.EncodeToString(sum.Sum(nil))
 }
 
 // MergeTOML deep-merges two TOML documents (overlay keys override base keys, while

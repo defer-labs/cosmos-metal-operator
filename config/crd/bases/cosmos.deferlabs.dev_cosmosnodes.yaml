@@ -51,6 +51,34 @@ spec:
           spec:
             description: CosmosNodeSpec defines the desired state of a CosmosNode.
             properties:
+              bootstrap:
+                description: Optional bootstrap artifact sources (genesis.json and
+                  addrbook.json).
+                properties:
+                  addrbookURL:
+                    description: HTTP(S) URL to download addrbook.json when missing
+                      (supports plain .json or gzipped .json.gz).
+                    type: string
+                    x-kubernetes-validations:
+                    - message: bootstrap.addrbookURL must start with http:// or https://
+                      rule: size(self) == 0 || self.startsWith('https://') || self.startsWith('http://')
+                  genesisSHA256:
+                    description: Optional expected 64-character hex SHA-256 digest
+                      of the decoded genesis.json content.
+                    pattern: ^([0-9a-fA-F]{64})?$
+                    type: string
+                  genesisURL:
+                    description: HTTP(S) URL to download genesis.json (supports plain
+                      .json or gzipped .json.gz).
+                    type: string
+                    x-kubernetes-validations:
+                    - message: bootstrap.genesisURL must start with http:// or https://
+                      rule: size(self) == 0 || self.startsWith('https://') || self.startsWith('http://')
+                type: object
+                x-kubernetes-validations:
+                - message: bootstrap.genesisSHA256 requires bootstrap.genesisURL
+                  rule: '!has(self.genesisSHA256) || size(self.genesisSHA256) == 0
+                    || (has(self.genesisURL) && size(self.genesisURL) > 0)'
               chain:
                 description: ChainSpec configures the Cosmos SDK / CometBFT chain
                   binary and settings.
@@ -83,13 +111,15 @@ spec:
                     default: /chain
                     description: |-
                       Chain home directory mounted inside the container (e.g. "/chain").
-                      Must be an absolute non-root path that does not overlap /etc/cosmos-overlays.
+                      Must be an absolute non-root path that does not overlap /etc/cosmos-overlays or /tmp/chain-defaults.
                     type: string
                     x-kubernetes-validations:
                     - message: chain.home must be an absolute non-root path that does
-                        not overlap /etc/cosmos-overlays
-                      rule: self == '' || (self.startsWith('/') && self != '/' &&
-                        self != '/etc' && self != '/etc/cosmos-overlays' && !self.startsWith('/etc/cosmos-overlays/'))
+                        not overlap /etc/cosmos-overlays or /tmp/chain-defaults
+                      rule: size(self) == 0 || (self.startsWith('/') && self != '/'
+                        && self != '/etc' && self != '/etc/' && self != '/etc/cosmos-overlays'
+                        && !self.startsWith('/etc/cosmos-overlays/') && self != '/tmp'
+                        && self != '/tmp/' && self != '/tmp/chain-defaults' && !self.startsWith('/tmp/chain-defaults/'))
                   id:
                     description: Genesis chain-id (e.g. "cosmoshub-4").
                     minLength: 1
