@@ -2,8 +2,11 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"path"
 	"strings"
 
@@ -25,12 +28,105 @@ import (
 
 const (
 	fieldOwner                 = "cosmos-metal-operator"
-	conditionTypeReady         = "Ready"
-	conditionTypeConfigCurrent = "ConfigCurrent"
 	configHashAnnotation       = "cosmos.deferlabs.dev/config-hash"
+	bootstrapHashAnnotation    = "cosmos.deferlabs.dev/bootstrap-hash"
 	configOverlaysVol          = "config-overlays"
 	configOverlaysMount        = "/etc/cosmos-overlays"
+	chainDefaultsVol           = "chain-defaults"
+	chainDefaultsMount         = "/tmp/chain-defaults"
+	initContainerVolumePerms   = "volume-perms"
+	initContainerChainInit     = "chain-init"
+	initContainerBootstrap     = "bootstrap"
+	initContainerConfigMerge   = "config-merge"
+	configHashMismatchExitCode = int32(4)
+
+	// DefaultHelperImage is the default container image providing the node-agent helper binary.
+	DefaultHelperImage = "ghcr.io/defer-labs/cosmos-metal-operator-node-agent:latest"
 )
+
+const chainInitScript = `bin="$1"
+chain_id="$2"
+moniker="$3"
+home_dir="$4"
+defaults_dir="$5"
+has_genesis_url="$6"
+init_marker="$home_dir/.chain-init-complete"
+init_in_progress="$home_dir/.chain-init-in-progress"
+
+is_complete_home() {
+  [ -d "$home_dir/data" ] &&
+    [ -s "$home_dir/config/genesis.json" ] &&
+    [ -s "$home_dir/config/node_key.json" ] &&
+    [ -s "$home_dir/config/priv_validator_key.json" ]
+}
+
+has_existing_db_state() {
+  [ -d "$home_dir/data/application.db" ] ||
+    [ -d "$home_dir/data/blockstore.db" ] ||
+    [ -d "$home_dir/data/state.db" ] ||
+    [ -d "$home_dir/data/tx_index.db" ] ||
+    [ -d "$home_dir/data/evidence.db" ] ||
+    [ -d "$home_dir/data/snapshots" ]
+}
+
+has_any_prior_state() {
+  [ -f "$init_marker" ] ||
+    has_existing_db_state ||
+    [ -e "$home_dir/data" ] ||
+    [ -e "$home_dir/config" ]
+}
+
+write_marker_atomic() {
+  tmp="$1.tmp.$$"
+  : > "$tmp"
+  mv -f "$tmp" "$1"
+}
+
+if [ -f "$init_in_progress" ] && [ ! -f "$init_marker" ] && ! has_existing_db_state; then
+  if [ -e "$home_dir/config/genesis.json" ]; then
+    mv -f "$home_dir/config/genesis.json" "$home_dir/config/genesis.json.interrupted"
+  fi
+  "$bin" init "$moniker" --chain-id "$chain_id" --home "$home_dir" --overwrite
+  is_complete_home
+  rm -f "$home_dir/config/genesis.json.interrupted"
+  write_marker_atomic "$init_marker"
+  rm -f "$init_in_progress"
+elif ! has_any_prior_state; then
+  write_marker_atomic "$init_in_progress"
+  "$bin" init "$moniker" --chain-id "$chain_id" --home "$home_dir" --overwrite
+  is_complete_home
+  write_marker_atomic "$init_marker"
+  rm -f "$init_in_progress"
+else
+  if [ ! -d "$home_dir/data" ]; then
+    echo "chain-init: existing home $home_dir is missing data directory; restore from snapshot or recreate PVC (refusing to reinitialize existing volume)" >&2
+    exit 1
+  fi
+  if [ ! -s "$home_dir/config/node_key.json" ]; then
+    echo "chain-init: existing home $home_dir is missing config/node_key.json; restore the node key before restarting (refusing to reinitialize existing volume)" >&2
+    exit 1
+  fi
+  if [ ! -s "$home_dir/config/priv_validator_key.json" ]; then
+    echo "chain-init: existing home $home_dir is missing config/priv_validator_key.json; restore the validator key before restarting (refusing to reinitialize existing volume)" >&2
+    exit 1
+  fi
+  if [ ! -s "$home_dir/config/genesis.json" ]; then
+    if [ "$has_genesis_url" = "true" ]; then
+      echo "chain-init: genesis.json is missing or empty on existing home $home_dir; deferring repair to bootstrap" >&2
+    else
+      echo "chain-init: existing home $home_dir has missing or empty config/genesis.json and no bootstrap.genesisURL is configured; restore genesis.json or configure bootstrap.genesisURL" >&2
+      exit 1
+    fi
+  else
+    if [ ! -f "$init_marker" ]; then
+      write_marker_atomic "$init_marker"
+    fi
+    rm -f "$init_in_progress"
+  fi
+fi
+
+rm -rf "$defaults_dir"/* "$defaults_dir"/.[!.]* "$defaults_dir"/..?*
+"$bin" init "$moniker" --chain-id "$chain_id" --home "$defaults_dir" --overwrite`
 
 var (
 	// ErrOwnershipConflict indicates an existing ConfigMap, PVC, or Pod with the target ordinal
@@ -51,7 +147,15 @@ var (
 // CosmosNodeReconciler reconciles a CosmosNode object.
 type CosmosNodeReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme      *runtime.Scheme
+	HelperImage string
+}
+
+func (r *CosmosNodeReconciler) helperImage() string {
+	if strings.TrimSpace(r.HelperImage) != "" {
+		return r.HelperImage
+	}
+	return DefaultHelperImage
 }
 
 // +kubebuilder:rbac:groups=cosmos.deferlabs.dev,resources=cosmosnodes,verbs=get;list;watch;create;update;patch;delete
@@ -77,7 +181,7 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if node.Spec.Replicas > 1 {
 		msg := fmt.Sprintf("spec.replicas=%d is not supported in Phase 1 (maximum 1)", node.Spec.Replicas)
 		if statusErr := r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, "UnsupportedReplicas", msg), nil); statusErr != nil {
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonUnsupportedReplicas, msg), nil, nil); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		return ctrl.Result{}, fmt.Errorf("%w: %s", ErrUnsupportedReplicas, msg)
@@ -92,23 +196,29 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if err != nil {
 			if errors.Is(err, ErrOwnershipConflict) {
 				_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-					readyCondition(node.Generation, metav1.ConditionFalse, "OwnershipConflict", err.Error()), nil)
+					readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil)
 			}
 			return ctrl.Result{}, err
 		}
-		reason, msg := "ScaledToZero", "Replicas set to 0; Pod stopped and PVC retained"
+		reason, msg := cosmosv1alpha1.ReasonScaledToZero, "Replicas set to 0; Pod stopped and PVC retained"
 		if phase == cosmosv1alpha1.PhaseProgressing {
-			reason, msg = "ScalingDown", "Gracefully terminating Pod"
+			reason, msg = cosmosv1alpha1.ReasonScalingDown, "Gracefully terminating Pod"
 		}
 		return ctrl.Result{}, r.updateStatus(ctx, &node, phase,
-			readyCondition(node.Generation, metav1.ConditionFalse, reason, msg), nil)
+			readyCondition(node.Generation, metav1.ConditionFalse, reason, msg), nil, nil)
 	}
 
-	// 1. Validate chain.home and render deterministic TOML overlays before touching any resources.
+	// 1. Validate chain.home, bootstrap settings, and render deterministic TOML overlays before touching any resources.
 	chainHome, err := resolveChainHome(node.Spec.Chain.Home)
 	if err != nil {
 		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, "InvalidConfig", err.Error()), nil)
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil)
+		return ctrl.Result{}, err
+	}
+
+	if err := validateBootstrap(node.Spec.Bootstrap); err != nil {
+		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil)
 		return ctrl.Result{}, err
 	}
 
@@ -116,16 +226,18 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		wrapped := fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, "InvalidConfig", wrapped.Error()), nil)
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, wrapped.Error()), nil, nil)
 		return ctrl.Result{}, wrapped
 	}
+
+	desiredBootstrapHash := bootstrapHash(node.Spec.Bootstrap)
 
 	// 2. Reconcile the per-ordinal ConfigMap (<name>-0-config): create-only when missing,
 	// typed Server-Side Apply with UID + ResourceVersion preconditions when already owned.
 	if err := r.ensureConfigMap(ctx, &node, instanceName, configMapName, overlays); err != nil {
 		if errors.Is(err, ErrOwnershipConflict) {
 			_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-				readyCondition(node.Generation, metav1.ConditionFalse, "OwnershipConflict", err.Error()), nil)
+				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil)
 		}
 		return ctrl.Result{}, err
 	}
@@ -135,39 +247,59 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.ensurePVC(ctx, &node, instanceName); err != nil {
 		if errors.Is(err, ErrOwnershipConflict) {
 			_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-				readyCondition(node.Generation, metav1.ConditionFalse, "OwnershipConflict", err.Error()), nil)
+				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil)
 		}
 		return ctrl.Result{}, err
 	}
 
 	// 4. Ensure the node Pod exists alongside the PVC and is owned by this CosmosNode.
-	pod, err := r.ensurePod(ctx, &node, instanceName, configMapName, chainHome, overlays)
+	pod, err := r.ensurePod(ctx, &node, instanceName, configMapName, chainHome, overlays, desiredBootstrapHash)
 	if err != nil {
 		if errors.Is(err, ErrOwnershipConflict) {
 			_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-				readyCondition(node.Generation, metav1.ConditionFalse, "OwnershipConflict", err.Error()), nil)
+				readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonOwnershipConflict, err.Error()), nil, nil)
 		}
 		return ctrl.Result{}, err
 	}
 
-	// 5. Reflect observed Pod readiness and config revision currency into CosmosNode.Status.
+	cfgCond := evaluatePodConfigCondition(pod, node.Generation, configMapName, overlays.Hash)
+	bootstrapCond := evaluatePodBootstrapCondition(pod, node.Generation, desiredBootstrapHash)
+
+	// Recover an unstarted Pod whose config-merge init container rejected a changed ConfigMap
+	// projection so it cannot loop in Init:CrashLoopBackOff indefinitely.
+	if pod.DeletionTimestamp.IsZero() &&
+		pod.Annotations[configHashAnnotation] != overlays.Hash &&
+		isPodBlockedByConfigHashMismatch(pod) {
+		if err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); err != nil && !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+		msg := fmt.Sprintf("Recreating unstarted Pod %s after config-merge rejected stale ConfigMap projection", instanceName)
+		if err := r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseProgressing,
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonRecreatingStaleConfigPod, msg),
+			&cfgCond, &bootstrapCond); err != nil {
+			return ctrl.Result{}, err
+		}
+		logger.Info("Deleted Pod stuck on stale config-merge revision", "instance", instanceName)
+		return ctrl.Result{}, nil
+	}
+
+	// 5. Reflect observed Pod readiness, config revision, and bootstrap revision into CosmosNode.Status.
 	phase := cosmosv1alpha1.PhaseProgressing
 	condStatus := metav1.ConditionFalse
-	reason := "PodNotReady"
+	reason := cosmosv1alpha1.ReasonPodNotReady
 	msg := fmt.Sprintf("Waiting for Pod %s to become Ready", instanceName)
 	if !pod.DeletionTimestamp.IsZero() {
-		reason = "PodTerminating"
+		reason = cosmosv1alpha1.ReasonPodTerminating
 		msg = fmt.Sprintf("Pod %s is terminating", instanceName)
 	} else if isPodReady(pod) {
 		phase = cosmosv1alpha1.PhaseReady
 		condStatus = metav1.ConditionTrue
-		reason = "PodReady"
+		reason = cosmosv1alpha1.ReasonPodReady
 		msg = fmt.Sprintf("Pod %s is Ready", instanceName)
 	}
 
-	cfgCond := evaluatePodConfigCondition(pod, node.Generation, configMapName, overlays.Hash)
 	if err := r.updateStatus(ctx, &node, phase,
-		readyCondition(node.Generation, condStatus, reason, msg), &cfgCond); err != nil {
+		readyCondition(node.Generation, condStatus, reason, msg), &cfgCond, &bootstrapCond); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -175,6 +307,7 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		"instance", instanceName,
 		"phase", phase,
 		"configCurrent", cfgCond.Status,
+		"bootstrapCurrent", bootstrapCond.Status,
 		"configHash", overlays.Hash[:12],
 	)
 	return ctrl.Result{}, nil
@@ -191,13 +324,57 @@ func resolveChainHome(raw string) (string, error) {
 	if cleaned == "/" {
 		return "", fmt.Errorf("%w: chain.home must not be root directory %q", ErrInvalidConfig, cleaned)
 	}
-	if cleaned == configOverlaysMount ||
-		strings.HasPrefix(cleaned, configOverlaysMount+"/") ||
-		strings.HasPrefix(configOverlaysMount, cleaned+"/") {
-		return "", fmt.Errorf("%w: chain.home %q overlaps reserved overlay mount path %q",
-			ErrInvalidConfig, raw, configOverlaysMount)
+	for _, reserved := range []string{configOverlaysMount, chainDefaultsMount} {
+		if cleaned == reserved ||
+			strings.HasPrefix(cleaned, reserved+"/") ||
+			strings.HasPrefix(reserved, cleaned+"/") {
+			return "", fmt.Errorf("%w: chain.home %q overlaps reserved mount path %q",
+				ErrInvalidConfig, raw, reserved)
+		}
 	}
 	return cleaned, nil
+}
+
+func validateBootstrap(b *cosmosv1alpha1.BootstrapSpec) error {
+	if b == nil {
+		return nil
+	}
+	if b.GenesisSHA256 != "" && b.GenesisURL == "" {
+		return fmt.Errorf("%w: bootstrap.genesisSHA256 requires bootstrap.genesisURL", ErrInvalidConfig)
+	}
+	if b.GenesisURL != "" {
+		if err := validateBootstrapURL("bootstrap.genesisURL", b.GenesisURL); err != nil {
+			return err
+		}
+	}
+	if b.GenesisSHA256 != "" {
+		if len(b.GenesisSHA256) != 64 {
+			return fmt.Errorf("%w: bootstrap.genesisSHA256 must be 64 hex characters", ErrInvalidConfig)
+		}
+		if _, err := hex.DecodeString(b.GenesisSHA256); err != nil {
+			return fmt.Errorf("%w: bootstrap.genesisSHA256 must be valid hex: %w", ErrInvalidConfig, err)
+		}
+	}
+	if b.AddrbookURL != "" {
+		if err := validateBootstrapURL("bootstrap.addrbookURL", b.AddrbookURL); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateBootstrapURL(field, raw string) error {
+	if strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("%w: %s %q must not contain leading or trailing whitespace", ErrInvalidConfig, field, raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%w: %s %q is not a valid URL: %w", ErrInvalidConfig, field, raw, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%w: %s %q must use http:// or https:// with a host", ErrInvalidConfig, field, raw)
+	}
+	return nil
 }
 
 func (r *CosmosNodeReconciler) ensureConfigMap(
@@ -322,6 +499,7 @@ func (r *CosmosNodeReconciler) ensurePod(
 	configMapName string,
 	home string,
 	overlays config.Overlays,
+	desiredBootstrapHash string,
 ) (*corev1.Pod, error) {
 	var existing corev1.Pod
 	err := r.Get(ctx, types.NamespacedName{Namespace: node.Namespace, Name: name}, &existing)
@@ -349,11 +527,18 @@ func (r *CosmosNodeReconciler) ensurePod(
 		runChown = *node.Spec.Storage.FSOwnership.ChownInitContainer
 	}
 
+	nonRoot := true
+	nonRootSC := &corev1.SecurityContext{
+		RunAsUser:    &uid,
+		RunAsGroup:   &gid,
+		RunAsNonRoot: &nonRoot,
+	}
+
 	var initContainers []corev1.Container
 	if runChown {
 		rootUID := int64(0)
 		initContainers = append(initContainers, corev1.Container{
-			Name:            "volume-perms",
+			Name:            initContainerVolumePerms,
 			Image:           "busybox:1.36",
 			Command:         []string{"chown", fmt.Sprintf("%d:%d", uid, gid), home},
 			SecurityContext: &corev1.SecurityContext{RunAsUser: &rootUID},
@@ -361,37 +546,94 @@ func (r *CosmosNodeReconciler) ensurePod(
 		})
 	}
 
-	nonRoot := true
+	hasGenesisURL := "false"
+	if node.Spec.Bootstrap != nil && node.Spec.Bootstrap.GenesisURL != "" {
+		hasGenesisURL = "true"
+	}
+
+	// chain-init initializes a fresh home (or known interrupted first attempt) once and always
+	// generates fresh default config.toml/app.toml into /tmp/chain-defaults for config-merge.
+	initContainers = append(initContainers, corev1.Container{
+		Name:            initContainerChainInit,
+		Image:           node.Spec.Chain.Image,
+		Command:         []string{"sh", "-ec", chainInitScript, "_", node.Spec.Chain.Binary, node.Spec.Chain.ID, name, home, chainDefaultsMount, hasGenesisURL},
+		SecurityContext: nonRootSC.DeepCopy(),
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "chain-data", MountPath: home},
+			{Name: chainDefaultsVol, MountPath: chainDefaultsMount},
+		},
+	})
+
+	if b := node.Spec.Bootstrap; b != nil && (b.GenesisURL != "" || b.AddrbookURL != "") {
+		bootstrapArgs := []string{"bootstrap", "--home", home}
+		if b.GenesisURL != "" {
+			bootstrapArgs = append(bootstrapArgs, "--chain-id", node.Spec.Chain.ID, "--genesis-url", b.GenesisURL)
+		}
+		if b.GenesisSHA256 != "" {
+			bootstrapArgs = append(bootstrapArgs, "--genesis-sha256", strings.ToLower(b.GenesisSHA256))
+		}
+		if b.AddrbookURL != "" {
+			bootstrapArgs = append(bootstrapArgs, "--addrbook-url", b.AddrbookURL)
+		}
+		initContainers = append(initContainers, corev1.Container{
+			Name:            initContainerBootstrap,
+			Image:           r.helperImage(),
+			Command:         []string{"node-agent"},
+			Args:            bootstrapArgs,
+			SecurityContext: nonRootSC.DeepCopy(),
+			VolumeMounts:    []corev1.VolumeMount{{Name: "chain-data", MountPath: home}},
+		})
+	}
+
+	initContainers = append(initContainers, corev1.Container{
+		Name:    initContainerConfigMerge,
+		Image:   r.helperImage(),
+		Command: []string{"node-agent"},
+		Args: []string{
+			"config-merge",
+			"--defaults-dir", path.Join(chainDefaultsMount, "config"),
+			"--overlay-dir", configOverlaysMount,
+			"--target-dir", path.Join(home, "config"),
+			"--expected-hash", overlays.Hash,
+		},
+		SecurityContext: nonRootSC.DeepCopy(),
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "chain-data", MountPath: home},
+			{Name: chainDefaultsVol, MountPath: chainDefaultsMount, ReadOnly: true},
+			{Name: configOverlaysVol, MountPath: configOverlaysMount, ReadOnly: true},
+		},
+	})
+
+	annotations := map[string]string{
+		configHashAnnotation: overlays.Hash,
+	}
+	if desiredBootstrapHash != "" {
+		annotations[bootstrapHashAnnotation] = desiredBootstrapHash
+	}
+
 	gracePeriod := int64(60)
 	pod := &corev1.Pod{
-		Name:      name,
-		Namespace: node.Namespace,
-		Labels:    defaultLabels(node, name),
-		Annotations: map[string]string{
-			configHashAnnotation: overlays.Hash,
-		},
+		Name:        name,
+		Namespace:   node.Namespace,
+		Labels:      defaultLabels(node, name),
+		Annotations: annotations,
 		Spec: corev1.PodSpec{
 			NodeSelector:                  node.Spec.NodeSelector,
 			TerminationGracePeriodSeconds: &gracePeriod,
 			InitContainers:                initContainers,
 			Containers: []corev1.Container{
 				{
-					Name:    "node",
-					Image:   node.Spec.Chain.Image,
-					Command: []string{node.Spec.Chain.Binary},
-					Args:    []string{"start", "--home", home},
-					SecurityContext: &corev1.SecurityContext{
-						RunAsUser:    &uid,
-						RunAsGroup:   &gid,
-						RunAsNonRoot: &nonRoot,
-					},
+					Name:            "node",
+					Image:           node.Spec.Chain.Image,
+					Command:         []string{node.Spec.Chain.Binary},
+					Args:            []string{"start", "--home", home},
+					SecurityContext: nonRootSC.DeepCopy(),
 					Ports: []corev1.ContainerPort{
 						{Name: "p2p", ContainerPort: 26656},
 						{Name: "rpc", ContainerPort: 26657},
 					},
 					VolumeMounts: []corev1.VolumeMount{
 						{Name: "chain-data", MountPath: home},
-						{Name: configOverlaysVol, MountPath: configOverlaysMount, ReadOnly: true},
 					},
 				},
 			},
@@ -401,6 +643,10 @@ func (r *CosmosNodeReconciler) ensurePod(
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 						ClaimName: name,
 					},
+				},
+				{
+					Name:     chainDefaultsVol,
+					EmptyDir: &corev1.EmptyDirVolumeSource{},
 				},
 				{
 					Name: configOverlaysVol,
@@ -427,35 +673,39 @@ func (r *CosmosNodeReconciler) ensurePod(
 func evaluatePodConfigCondition(pod *corev1.Pod, generation int64, configMapName, desiredHash string) metav1.Condition {
 	if !podHasConfigProjection(pod, configMapName) {
 		return metav1.Condition{
-			Type:               conditionTypeConfigCurrent,
+			Type:               cosmosv1alpha1.ConditionConfigCurrent,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: generation,
-			Reason:             "ConfigMountMissing",
+			Reason:             cosmosv1alpha1.ReasonConfigMountMissing,
 			Message:            fmt.Sprintf("Pod %s is missing read-only ConfigMap projection %s at %s", pod.Name, configMapName, configOverlaysMount),
 		}
 	}
 	podHash := pod.Annotations[configHashAnnotation]
 	if podHash != desiredHash {
 		return metav1.Condition{
-			Type:               conditionTypeConfigCurrent,
+			Type:               cosmosv1alpha1.ConditionConfigCurrent,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: generation,
-			Reason:             "ConfigPendingRollout",
+			Reason:             cosmosv1alpha1.ReasonConfigPendingRollout,
 			Message:            fmt.Sprintf("Pod %s config hash %q does not match desired %q", pod.Name, shortHash(podHash), shortHash(desiredHash)),
 		}
 	}
 	return metav1.Condition{
-		Type:               conditionTypeConfigCurrent,
+		Type:               cosmosv1alpha1.ConditionConfigCurrent,
 		Status:             metav1.ConditionTrue,
 		ObservedGeneration: generation,
-		Reason:             "ConfigUpToDate",
+		Reason:             cosmosv1alpha1.ReasonConfigUpToDate,
 		Message:            fmt.Sprintf("Pod %s matches desired config revision %s", pod.Name, shortHash(desiredHash)),
 	}
 }
 
 func podHasConfigProjection(pod *corev1.Pod, configMapName string) bool {
-	hasVolume := false
+	var hasOverlayVol, hasDefaultsVol bool
 	for _, v := range pod.Spec.Volumes {
+		if v.Name == chainDefaultsVol && v.EmptyDir != nil {
+			hasDefaultsVol = true
+			continue
+		}
 		if v.Name != configOverlaysVol || v.ConfigMap == nil || v.ConfigMap.Name != configMapName {
 			continue
 		}
@@ -469,22 +719,100 @@ func podHasConfigProjection(pod *corev1.Pod, configMapName string) bool {
 			}
 		}
 		if hasConfigKey && hasAppKey {
-			hasVolume = true
-			break
+			hasOverlayVol = true
 		}
 	}
-	if !hasVolume {
+	if !hasOverlayVol || !hasDefaultsVol {
 		return false
 	}
 
-	for _, c := range pod.Spec.Containers {
-		if c.Name != "node" {
+	expectedHash := pod.Annotations[configHashAnnotation]
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name != initContainerConfigMerge {
 			continue
 		}
+		var hasOverlayMount, hasDefaultsMount bool
 		for _, m := range c.VolumeMounts {
 			if m.Name == configOverlaysVol && m.MountPath == configOverlaysMount && m.ReadOnly {
-				return true
+				hasOverlayMount = true
 			}
+			if m.Name == chainDefaultsVol && m.MountPath == chainDefaultsMount && m.ReadOnly {
+				hasDefaultsMount = true
+			}
+		}
+		if hasOverlayMount && hasDefaultsMount && (expectedHash == "" || hasFlagValue(c.Args, "--expected-hash", expectedHash)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFlagValue(args []string, flagName, want string) bool {
+	for i := range len(args) - 1 {
+		if args[i] == flagName && args[i+1] == want {
+			return true
+		}
+	}
+	return false
+}
+
+func bootstrapHash(b *cosmosv1alpha1.BootstrapSpec) string {
+	if b == nil || (b.GenesisURL == "" && b.GenesisSHA256 == "" && b.AddrbookURL == "") {
+		return ""
+	}
+	sum := sha256.New()
+	sum.Write([]byte(b.GenesisURL))
+	sum.Write([]byte{0})
+	sum.Write([]byte(strings.ToLower(b.GenesisSHA256)))
+	sum.Write([]byte{0})
+	sum.Write([]byte(b.AddrbookURL))
+	return hex.EncodeToString(sum.Sum(nil))
+}
+
+func evaluatePodBootstrapCondition(pod *corev1.Pod, generation int64, desiredHash string) metav1.Condition {
+	podHash := pod.Annotations[bootstrapHashAnnotation]
+	if podHash != desiredHash {
+		return metav1.Condition{
+			Type:               cosmosv1alpha1.ConditionBootstrapCurrent,
+			Status:             metav1.ConditionFalse,
+			ObservedGeneration: generation,
+			Reason:             cosmosv1alpha1.ReasonBootstrapPendingRollout,
+			Message: fmt.Sprintf("Pod %s bootstrap revision %q does not match desired %q; recreate Pod to apply updated bootstrap inputs",
+				pod.Name, shortHash(podHash), shortHash(desiredHash)),
+		}
+	}
+	return metav1.Condition{
+		Type:               cosmosv1alpha1.ConditionBootstrapCurrent,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: generation,
+		Reason:             cosmosv1alpha1.ReasonBootstrapUpToDate,
+		Message:            fmt.Sprintf("Pod %s matches desired bootstrap configuration", pod.Name),
+	}
+}
+
+func isPodBlockedByConfigHashMismatch(pod *corev1.Pod) bool {
+	if isPodReady(pod) {
+		return false
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name != "node" {
+			continue
+		}
+		if (cs.Started != nil && *cs.Started) || cs.State.Running != nil || cs.State.Terminated != nil {
+			return false
+		}
+	}
+	for _, ics := range pod.Status.InitContainerStatuses {
+		if ics.Name != initContainerConfigMerge {
+			continue
+		}
+		if ics.State.Terminated != nil && ics.State.Terminated.ExitCode == configHashMismatchExitCode {
+			return true
+		}
+		if ics.State.Waiting != nil &&
+			ics.LastTerminationState.Terminated != nil &&
+			ics.LastTerminationState.Terminated.ExitCode == configHashMismatchExitCode {
+			return true
 		}
 	}
 	return false
@@ -499,7 +827,7 @@ func shortHash(h string) string {
 
 func readyCondition(generation int64, status metav1.ConditionStatus, reason, message string) metav1.Condition {
 	return metav1.Condition{
-		Type:               conditionTypeReady,
+		Type:               cosmosv1alpha1.ConditionReady,
 		Status:             status,
 		ObservedGeneration: generation,
 		Reason:             reason,
@@ -521,17 +849,22 @@ func (r *CosmosNodeReconciler) updateStatus(
 	phase cosmosv1alpha1.NodePhase,
 	readyCond metav1.Condition,
 	configCond *metav1.Condition,
+	bootstrapCond *metav1.Condition,
 ) error {
-	existingReady := meta.FindStatusCondition(node.Status.Conditions, conditionTypeReady)
-	existingCfg := meta.FindStatusCondition(node.Status.Conditions, conditionTypeConfigCurrent)
+	existingReady := meta.FindStatusCondition(node.Status.Conditions, cosmosv1alpha1.ConditionReady)
+	existingCfg := meta.FindStatusCondition(node.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
+	existingBootstrap := meta.FindStatusCondition(node.Status.Conditions, cosmosv1alpha1.ConditionBootstrapCurrent)
 
 	cfgUnchanged := (configCond == nil && existingCfg == nil) ||
 		(configCond != nil && conditionMatches(existingCfg, *configCond))
+	bootstrapUnchanged := (bootstrapCond == nil && existingBootstrap == nil) ||
+		(bootstrapCond != nil && conditionMatches(existingBootstrap, *bootstrapCond))
 
 	if node.Status.ObservedGeneration == node.Generation &&
 		node.Status.Phase == phase &&
 		conditionMatches(existingReady, readyCond) &&
-		cfgUnchanged {
+		cfgUnchanged &&
+		bootstrapUnchanged {
 		return nil
 	}
 
@@ -541,7 +874,12 @@ func (r *CosmosNodeReconciler) updateStatus(
 	if configCond != nil {
 		meta.SetStatusCondition(&node.Status.Conditions, *configCond)
 	} else {
-		meta.RemoveStatusCondition(&node.Status.Conditions, conditionTypeConfigCurrent)
+		meta.RemoveStatusCondition(&node.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
+	}
+	if bootstrapCond != nil {
+		meta.SetStatusCondition(&node.Status.Conditions, *bootstrapCond)
+	} else {
+		meta.RemoveStatusCondition(&node.Status.Conditions, cosmosv1alpha1.ConditionBootstrapCurrent)
 	}
 	return r.Status().Update(ctx, node)
 }

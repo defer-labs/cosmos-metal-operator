@@ -3,9 +3,13 @@ package controller
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -20,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
 
 	cosmosv1alpha1 "github.com/defer-labs/cosmos-metal-operator/api/v1alpha1"
 	"github.com/defer-labs/cosmos-metal-operator/internal/config"
@@ -127,11 +132,20 @@ func TestCosmosNodeReconciler_CreatesConfigMapPVCAndPod(t *testing.T) {
 		t.Fatalf("Pod config-hash = %q, want %q", pod.Annotations[configHashAnnotation], wantOverlays.Hash)
 	}
 	if !podHasConfigProjection(&pod, "cosmos-hub-0-config") {
-		t.Fatalf("expected valid read-only config-overlays projection on Pod: volumes=%+v mounts=%+v",
-			pod.Spec.Volumes, pod.Spec.Containers[0].VolumeMounts)
+		t.Fatalf("expected valid read-only config-overlays projection on Pod: volumes=%+v initContainers=%+v",
+			pod.Spec.Volumes, pod.Spec.InitContainers)
 	}
-	if len(pod.Spec.InitContainers) != 1 || pod.Spec.InitContainers[0].Name != "volume-perms" {
-		t.Fatalf("expected volume-perms init container, got %+v", pod.Spec.InitContainers)
+	wantInits := []string{initContainerVolumePerms, initContainerChainInit, initContainerConfigMerge}
+	if len(pod.Spec.InitContainers) != len(wantInits) {
+		t.Fatalf("expected init containers %v, got %d (%+v)", wantInits, len(pod.Spec.InitContainers), pod.Spec.InitContainers)
+	}
+	for i, name := range wantInits {
+		if pod.Spec.InitContainers[i].Name != name {
+			t.Fatalf("initContainer[%d] = %q, want %q", i, pod.Spec.InitContainers[i].Name, name)
+		}
+	}
+	if pod.Spec.InitContainers[2].Image != DefaultHelperImage {
+		t.Fatalf("config-merge image = %q, want %q", pod.Spec.InitContainers[2].Image, DefaultHelperImage)
 	}
 
 	var updated cosmosv1alpha1.CosmosNode
@@ -141,8 +155,8 @@ func TestCosmosNodeReconciler_CreatesConfigMapPVCAndPod(t *testing.T) {
 	if updated.Status.Phase != cosmosv1alpha1.PhaseProgressing || updated.Status.ObservedGeneration != 1 {
 		t.Fatalf("unexpected status after first reconcile: %+v", updated.Status)
 	}
-	cfgCond := meta.FindStatusCondition(updated.Status.Conditions, conditionTypeConfigCurrent)
-	if cfgCond == nil || cfgCond.Status != metav1.ConditionTrue || cfgCond.Reason != "ConfigUpToDate" {
+	cfgCond := meta.FindStatusCondition(updated.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
+	if cfgCond == nil || cfgCond.Status != metav1.ConditionTrue || cfgCond.Reason != cosmosv1alpha1.ReasonConfigUpToDate {
 		t.Fatalf("expected ConfigCurrent=True (ConfigUpToDate), got %+v", cfgCond)
 	}
 
@@ -162,7 +176,7 @@ func TestCosmosNodeReconciler_CreatesConfigMapPVCAndPod(t *testing.T) {
 	if updated.Status.Phase != cosmosv1alpha1.PhaseReady {
 		t.Fatalf("expected Phase=Ready, got %q", updated.Status.Phase)
 	}
-	cfgCond = meta.FindStatusCondition(updated.Status.Conditions, conditionTypeConfigCurrent)
+	cfgCond = meta.FindStatusCondition(updated.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
 	if cfgCond == nil || cfgCond.Status != metav1.ConditionTrue {
 		t.Fatalf("expected ConfigCurrent=True on unchanged render, got %+v", cfgCond)
 	}
@@ -602,8 +616,8 @@ func TestCosmosNodeReconciler_ConfigMapSSAPreservesAnnotationsAndTracksPendingRe
 	if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
 		t.Fatal(err)
 	}
-	cfgCond := meta.FindStatusCondition(current.Status.Conditions, conditionTypeConfigCurrent)
-	if cfgCond == nil || cfgCond.Status != metav1.ConditionFalse || cfgCond.Reason != "ConfigPendingRollout" {
+	cfgCond := meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
+	if cfgCond == nil || cfgCond.Status != metav1.ConditionFalse || cfgCond.Reason != cosmosv1alpha1.ReasonConfigPendingRollout {
 		t.Fatalf("expected ConfigCurrent=False (ConfigPendingRollout), got %+v", cfgCond)
 	}
 
@@ -617,8 +631,8 @@ func TestCosmosNodeReconciler_ConfigMapSSAPreservesAnnotationsAndTracksPendingRe
 	if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
 		t.Fatal(err)
 	}
-	cfgCond = meta.FindStatusCondition(current.Status.Conditions, conditionTypeConfigCurrent)
-	if cfgCond == nil || cfgCond.Status != metav1.ConditionTrue || cfgCond.Reason != "ConfigUpToDate" {
+	cfgCond = meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
+	if cfgCond == nil || cfgCond.Status != metav1.ConditionTrue || cfgCond.Reason != cosmosv1alpha1.ReasonConfigUpToDate {
 		t.Fatalf("expected ConfigCurrent=True after Pod recreation, got %+v", cfgCond)
 	}
 }
@@ -658,8 +672,8 @@ func TestCosmosNodeReconciler_OlderPodWithoutProjectionReportsConfigMountMissing
 	if err := c.Get(ctx, req.NamespacedName, &updated); err != nil {
 		t.Fatal(err)
 	}
-	cfgCond := meta.FindStatusCondition(updated.Status.Conditions, conditionTypeConfigCurrent)
-	if cfgCond == nil || cfgCond.Status != metav1.ConditionFalse || cfgCond.Reason != "ConfigMountMissing" {
+	cfgCond := meta.FindStatusCondition(updated.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
+	if cfgCond == nil || cfgCond.Status != metav1.ConditionFalse || cfgCond.Reason != cosmosv1alpha1.ReasonConfigMountMissing {
 		t.Fatalf("expected ConfigCurrent=False (ConfigMountMissing) for pre-1B Pod, got %+v", cfgCond)
 	}
 }
@@ -929,6 +943,12 @@ func TestCosmosNodeReconciler_ChainHomeValidationAndCustomHomeMount(t *testing.T
 		"/etc/cosmos-overlays/",
 		"/etc/cosmos-overlays/data",
 		"/etc",
+		"/etc/",
+		"/tmp",
+		"/tmp/",
+		"/tmp/chain-defaults",
+		"/tmp/chain-defaults/",
+		"/tmp/chain-defaults/sub",
 		"/",
 		"relative/chain",
 	}
@@ -985,9 +1005,10 @@ func TestCosmosNodeReconciler_ChainHomeValidationAndCustomHomeMount(t *testing.T
 			t.Fatalf("hash mismatch: got %q, want %q", pod.Annotations[configHashAnnotation], wantOverlays.Hash)
 		}
 
-		// Verify volume-perms passes chown args directly (no shell word-splitting on spaces).
-		if len(pod.Spec.InitContainers) != 1 {
-			t.Fatalf("expected 1 init container, got %d", len(pod.Spec.InitContainers))
+		// Verify volume-perms passes chown args directly (no shell word-splitting on spaces)
+		// and chain-init + config-merge receive the exact cleaned path.
+		if len(pod.Spec.InitContainers) != 3 {
+			t.Fatalf("expected 3 init containers, got %d", len(pod.Spec.InitContainers))
 		}
 		initC := pod.Spec.InitContainers[0]
 		wantCmd := []string{"chown", "1025:1025", "/var/lib/chain data"}
@@ -1001,20 +1022,775 @@ func TestCosmosNodeReconciler_ChainHomeValidationAndCustomHomeMount(t *testing.T
 			t.Fatalf("unexpected volume-perms mount: %+v", initC.VolumeMounts)
 		}
 
+		chainInit := pod.Spec.InitContainers[1]
+		if chainInit.Name != initContainerChainInit || len(chainInit.Command) != 10 ||
+			chainInit.Command[7] != "/var/lib/chain data" || chainInit.Command[9] != "false" {
+			t.Fatalf("unexpected chain-init command: %q", chainInit.Command)
+		}
+
+		configMerge := pod.Spec.InitContainers[2]
+		if configMerge.Name != initContainerConfigMerge {
+			t.Fatalf("expected config-merge init container, got %q", configMerge.Name)
+		}
+		if len(configMerge.Args) != 9 ||
+			configMerge.Args[6] != "/var/lib/chain data/config" ||
+			configMerge.Args[7] != "--expected-hash" ||
+			configMerge.Args[8] != wantOverlays.Hash {
+			t.Fatalf("unexpected config-merge args: %q", configMerge.Args)
+		}
+
 		mounts := pod.Spec.Containers[0].VolumeMounts
-		if len(mounts) != 2 {
-			t.Fatalf("expected 2 volume mounts, got %+v", mounts)
+		if len(mounts) != 1 {
+			t.Fatalf("expected 1 volume mount on node container, got %+v", mounts)
 		}
 		if mounts[0].Name != "chain-data" || mounts[0].MountPath != "/var/lib/chain data" || mounts[0].ReadOnly {
 			t.Fatalf("unexpected chain-data mount: %+v", mounts[0])
-		}
-		if mounts[1].Name != configOverlaysVol || mounts[1].MountPath != configOverlaysMount || !mounts[1].ReadOnly {
-			t.Fatalf("unexpected config-overlays mount: %+v", mounts[1])
 		}
 		if !podHasConfigProjection(&pod, "cosmos-hub-0-config") {
 			t.Fatalf("expected config-overlays projection referencing cosmos-hub-0-config")
 		}
 	})
+}
+
+func TestCosmosNodeReconciler_BootstrapInitPipelineAndValidation(t *testing.T) {
+	t.Run("wires_ordered_init_pipeline_with_bootstrap_and_custom_helper_image", func(t *testing.T) {
+		ctx := context.Background()
+		node := sampleCosmosNode(1)
+		sha := strings.Repeat("AB", 32)
+		node.Spec.Bootstrap = &cosmosv1alpha1.BootstrapSpec{
+			GenesisURL:    "https://snapshots.example.com/genesis.json.gz",
+			GenesisSHA256: sha,
+			AddrbookURL:   "https://snapshots.example.com/addrbook.json",
+		}
+
+		c, scheme := newFakeClient(t, node)
+		reconciler := &CosmosNodeReconciler{
+			Client:      c,
+			Scheme:      scheme,
+			HelperImage: "registry.internal/node-agent:v0.1.0",
+		}
+		req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+		if _, err := reconciler.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile with bootstrap: %v", err)
+		}
+
+		var pod corev1.Pod
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+			t.Fatal(err)
+		}
+
+		wantNames := []string{
+			initContainerVolumePerms,
+			initContainerChainInit,
+			initContainerBootstrap,
+			initContainerConfigMerge,
+		}
+		if len(pod.Spec.InitContainers) != len(wantNames) {
+			t.Fatalf("expected %d init containers (%v), got %d", len(wantNames), wantNames, len(pod.Spec.InitContainers))
+		}
+		for i, want := range wantNames {
+			if pod.Spec.InitContainers[i].Name != want {
+				t.Fatalf("initContainer[%d] = %q, want %q", i, pod.Spec.InitContainers[i].Name, want)
+			}
+		}
+
+		chainInitC := pod.Spec.InitContainers[1]
+		if len(chainInitC.Command) != 10 || chainInitC.Command[9] != "true" {
+			t.Fatalf("expected chain-init has_genesis_url=\"true\", got %q", chainInitC.Command)
+		}
+
+		bootstrapC := pod.Spec.InitContainers[2]
+		if bootstrapC.Image != "registry.internal/node-agent:v0.1.0" {
+			t.Fatalf("bootstrap image = %q, want custom helper image", bootstrapC.Image)
+		}
+		wantArgs := []string{
+			"bootstrap",
+			"--home", "/chain",
+			"--chain-id", "cosmoshub-4",
+			"--genesis-url", "https://snapshots.example.com/genesis.json.gz",
+			"--genesis-sha256", strings.ToLower(sha),
+			"--addrbook-url", "https://snapshots.example.com/addrbook.json",
+		}
+		if len(bootstrapC.Args) != len(wantArgs) {
+			t.Fatalf("bootstrap args mismatch:\ngot:  %q\nwant: %q", bootstrapC.Args, wantArgs)
+		}
+		for i := range wantArgs {
+			if bootstrapC.Args[i] != wantArgs[i] {
+				t.Fatalf("bootstrap arg[%d] = %q, want %q", i, bootstrapC.Args[i], wantArgs[i])
+			}
+		}
+
+		configMergeC := pod.Spec.InitContainers[3]
+		if configMergeC.Image != "registry.internal/node-agent:v0.1.0" {
+			t.Fatalf("config-merge image = %q, want custom helper image", configMergeC.Image)
+		}
+	})
+
+	t.Run("rejects_invalid_bootstrap_before_creating_resources", func(t *testing.T) {
+		invalidSpecs := []struct {
+			name string
+			spec *cosmosv1alpha1.BootstrapSpec
+		}{
+			{
+				name: "sha_without_genesis_url",
+				spec: &cosmosv1alpha1.BootstrapSpec{GenesisSHA256: strings.Repeat("a", 64)},
+			},
+			{
+				name: "invalid_genesis_scheme",
+				spec: &cosmosv1alpha1.BootstrapSpec{GenesisURL: "file:///etc/passwd"},
+			},
+			{
+				name: "genesis_missing_host",
+				spec: &cosmosv1alpha1.BootstrapSpec{GenesisURL: "https://"},
+			},
+			{
+				name: "invalid_sha_length",
+				spec: &cosmosv1alpha1.BootstrapSpec{
+					GenesisURL:    "https://example.com/genesis.json",
+					GenesisSHA256: "deadbeef",
+				},
+			},
+			{
+				name: "invalid_addrbook_scheme",
+				spec: &cosmosv1alpha1.BootstrapSpec{AddrbookURL: "ftp://example.com/addrbook.json"},
+			},
+		}
+
+		for _, tc := range invalidSpecs {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				node := sampleCosmosNode(1)
+				node.Spec.Bootstrap = tc.spec
+				c, scheme := newFakeClient(t, node)
+				reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
+				req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+				_, err := reconciler.Reconcile(ctx, req)
+				if !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("expected ErrInvalidConfig, got %v", err)
+				}
+
+				var cms corev1.ConfigMapList
+				if err := c.List(ctx, &cms); err != nil {
+					t.Fatal(err)
+				}
+				var pods corev1.PodList
+				if err := c.List(ctx, &pods); err != nil {
+					t.Fatal(err)
+				}
+				if len(cms.Items) != 0 || len(pods.Items) != 0 {
+					t.Fatalf("expected 0 child resources on invalid bootstrap, got cms=%d pods=%d", len(cms.Items), len(pods.Items))
+				}
+			})
+		}
+	})
+}
+
+func TestCosmosNodeReconciler_BootstrapEditsSurfacedOnReadyAndWaitingPods(t *testing.T) {
+	for _, podReady := range []bool{true, false} {
+		name := "waiting_on_bootstrap"
+		if podReady {
+			name = "ready_pod"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			node := sampleCosmosNode(1)
+			node.Spec.Bootstrap = &cosmosv1alpha1.BootstrapSpec{
+				GenesisURL: "https://snapshots.example.com/v1/genesis.json",
+			}
+
+			c, scheme := newFakeClient(t, node)
+			reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
+			req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+			if _, err := reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("initial reconcile: %v", err)
+			}
+
+			var pod corev1.Pod
+			if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+				t.Fatal(err)
+			}
+			initialBootstrapHash := pod.Annotations[bootstrapHashAnnotation]
+			if podReady {
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				if err := c.Status().Update(ctx, &pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Edit bootstrap URL + add SHA-256 checksum on the CosmosNode.
+			var current cosmosv1alpha1.CosmosNode
+			if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+				t.Fatal(err)
+			}
+			current.Spec.Bootstrap = &cosmosv1alpha1.BootstrapSpec{
+				GenesisURL:    "https://snapshots.example.com/v2/genesis.json",
+				GenesisSHA256: strings.Repeat("a", 64),
+			}
+			current.Generation = 2
+			if err := c.Update(ctx, &current); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("reconcile after bootstrap edit: %v", err)
+			}
+
+			// Phase 1 leaves automatic Pod replacement to Phase 3: Pod stays intact with original revision.
+			if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+				t.Fatalf("Pod should not be automatically replaced on bootstrap edit in Phase 1: %v", err)
+			}
+			if pod.Annotations[bootstrapHashAnnotation] != initialBootstrapHash {
+				t.Fatalf("Pod bootstrap-hash annotation was rewritten in place")
+			}
+
+			// Status MUST surface BootstrapCurrent=False (BootstrapPendingRollout) while keeping ConfigCurrent=True.
+			if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+				t.Fatal(err)
+			}
+			bCond := meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionBootstrapCurrent)
+			if bCond == nil || bCond.Status != metav1.ConditionFalse || bCond.Reason != cosmosv1alpha1.ReasonBootstrapPendingRollout {
+				t.Fatalf("expected BootstrapCurrent=False (BootstrapPendingRollout), got %+v", bCond)
+			}
+			cfgCond := meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionConfigCurrent)
+			if cfgCond == nil || cfgCond.Status != metav1.ConditionTrue {
+				t.Fatalf("expected ConfigCurrent=True on bootstrap-only edit, got %+v", cfgCond)
+			}
+
+			// Once Pod is manually deleted and recreated, BootstrapCurrent returns to True.
+			if err := c.Delete(ctx, &pod); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reconciler.Reconcile(ctx, req); err != nil {
+				t.Fatalf("recreate reconcile: %v", err)
+			}
+			if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+				t.Fatal(err)
+			}
+			bCond = meta.FindStatusCondition(current.Status.Conditions, cosmosv1alpha1.ConditionBootstrapCurrent)
+			if bCond == nil || bCond.Status != metav1.ConditionTrue || bCond.Reason != cosmosv1alpha1.ReasonBootstrapUpToDate {
+				t.Fatalf("expected BootstrapCurrent=True after Pod recreation, got %+v", bCond)
+			}
+		})
+	}
+}
+
+func TestCosmosNodeReconciler_RecoversStaleConfigMergeMismatchPod(t *testing.T) {
+	ctx := context.Background()
+	node := sampleCosmosNode(1)
+	c, scheme := newFakeClient(t, node)
+	reconciler := &CosmosNodeReconciler{Client: c, Scheme: scheme}
+	req := ctrl.Request{Namespace: "default", Name: "cosmos-hub"}
+
+	// 1. Initial reconcile creates ConfigMap + PVC + Pod at hash1.
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. User updates TOML overrides -> ConfigMap updates to hash2 while Pod still expects hash1.
+	var current cosmosv1alpha1.CosmosNode
+	if err := c.Get(ctx, req.NamespacedName, &current); err != nil {
+		t.Fatal(err)
+	}
+	current.Spec.Chain.AppDBBackend = "pebbledb"
+	current.Generation = 2
+	if err := c.Update(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate config-merge failing with exit code 1 (non-hash error): Pod MUST NOT be auto-deleted.
+	var pod corev1.Pod
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+		Name: initContainerConfigMerge,
+		State: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: 1},
+		},
+	}}
+	if err := c.Status().Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+		t.Fatalf("Pod with exit code 1 should not be auto-deleted: %v", err)
+	}
+
+	// 3. Simulate config-merge failing with ExitCodeConfigHashMismatch (4) in CrashLoopBackOff:
+	// controller deletes the stuck unstarted Pod so the next reconcile recreates it cleanly at hash2.
+	pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+		Name: initContainerConfigMerge,
+		State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"},
+		},
+		LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: configHashMismatchExitCode},
+		},
+	}}
+	if err := c.Status().Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("recovery reconcile: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected stuck Pod to be deleted for recovery, got err=%v", err)
+	}
+
+	// Follow-up reconcile creates a fresh Pod with the new desired hash and ConfigCurrent=True.
+	if _, err := reconciler.Reconcile(ctx, req); err != nil {
+		t.Fatalf("recreate reconcile: %v", err)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "cosmos-hub-0"}, &pod); err != nil {
+		t.Fatalf("expected recreated Pod: %v", err)
+	}
+	wantOverlays, err := config.RenderOverlays(current.Spec.Chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Annotations[configHashAnnotation] != wantOverlays.Hash {
+		t.Fatalf("recreated Pod hash = %q, want %q", pod.Annotations[configHashAnnotation], wantOverlays.Hash)
+	}
+}
+
+func TestChainInitScript_HandlesInterruptionRestartAndLegacyPopulatedHome(t *testing.T) {
+	ctx := context.Background()
+
+	runScript := func(t *testing.T, binPath, homeDir, defaultsDir string, hasGenesisURL bool) ([]byte, error) {
+		t.Helper()
+		flag := "false"
+		if hasGenesisURL {
+			flag = "true"
+		}
+		cmd := exec.CommandContext(ctx, "sh", "-ec", chainInitScript, "_", binPath, "cosmoshub-4", "cosmos-hub-0", homeDir, defaultsDir, flag)
+		return cmd.CombinedOutput()
+	}
+
+	// Write a stub chain binary that:
+	// - logs every "--home <dir>" invocation to $CALL_LOG
+	// - if $FAIL_ONCE_FILE exists, creates "$home/data" and exits 21 after removing $FAIL_ONCE_FILE
+	// - otherwise creates data/ + config/{genesis,node_key,priv_validator_key}.json + config/{config,app}.toml
+	makeStubBinary := func(t *testing.T, dir, callLog, failOnceFile string) string {
+		t.Helper()
+		binPath := filepath.Join(dir, "stub-chaind")
+		script := `#!/bin/sh
+set -e
+home=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--home" ]; then
+    home="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+echo "$home" >> "` + callLog + `"
+if [ -f "` + failOnceFile + `" ]; then
+  rm -f "` + failOnceFile + `"
+  mkdir -p "$home/data"
+  exit 21
+fi
+mkdir -p "$home/data" "$home/config"
+printf '{"chain_id":"cosmoshub-4"}\n' > "$home/config/genesis.json"
+printf '{"priv_key":"generated"}\n' > "$home/config/node_key.json"
+printf '{"priv_key":"val"}\n' > "$home/config/priv_validator_key.json"
+printf 'moniker = "fresh-default"\n' > "$home/config/config.toml"
+printf 'minimum-gas-prices = "0uatom"\n' > "$home/config/app.toml"
+`
+		if err := os.WriteFile(binPath, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return binPath
+	}
+
+	t.Run("interruption_after_data_creation_recovers_on_retry", func(t *testing.T) {
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "chain home")
+		defaultsDir := filepath.Join(tmp, "defaults")
+		if err := os.MkdirAll(homeDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(defaultsDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		callLog := filepath.Join(tmp, "calls.log")
+		failOnce := filepath.Join(tmp, "fail-once")
+		if err := os.WriteFile(failOnce, []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stub := makeStubBinary(t, tmp, callLog, failOnce)
+
+		// Attempt 1 fails with exit 21 after creating data/.
+		if _, err := runScript(t, stub, homeDir, defaultsDir, false); err == nil {
+			t.Fatalf("expected first run to fail when stub exits 21")
+		}
+		if _, err := os.Stat(filepath.Join(homeDir, ".chain-init-complete")); !os.IsNotExist(err) {
+			t.Fatalf("init marker must not exist after interrupted init")
+		}
+		if _, err := os.Stat(filepath.Join(homeDir, ".chain-init-in-progress")); err != nil {
+			t.Fatalf("expected in-progress marker after interrupted first init: %v", err)
+		}
+
+		// Attempt 2 MUST finish initializing homeDir (creating genesis & keys) AND write defaultsDir.
+		if out, err := runScript(t, stub, homeDir, defaultsDir, false); err != nil {
+			t.Fatalf("retry run failed: %v\n%s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(homeDir, ".chain-init-in-progress")); !os.IsNotExist(err) {
+			t.Fatalf("in-progress marker must be cleared after successful init")
+		}
+		for _, p := range []string{
+			filepath.Join(homeDir, ".chain-init-complete"),
+			filepath.Join(homeDir, "config", "genesis.json"),
+			filepath.Join(homeDir, "config", "node_key.json"),
+			filepath.Join(homeDir, "config", "priv_validator_key.json"),
+			filepath.Join(defaultsDir, "config", "config.toml"),
+			filepath.Join(defaultsDir, "config", "app.toml"),
+		} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("expected %s after retry recovery: %v", p, err)
+			}
+		}
+
+		// Attempt 3 (normal restart): modifies genesis & node_key, wipes defaultsDir stale file;
+		// homeDir MUST NOT be re-initialized while defaultsDir MUST be regenerated.
+		if err := os.WriteFile(filepath.Join(homeDir, "config", "genesis.json"), []byte(`{"chain_id":"real-genesis"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "config", "node_key.json"), []byte(`{"priv_key":"keep-me"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(defaultsDir, "stale.txt"), []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runScript(t, stub, homeDir, defaultsDir, false); err != nil {
+			t.Fatalf("restart run failed: %v\n%s", err, out)
+		}
+		gotGenesis, err := os.ReadFile(filepath.Join(homeDir, "config", "genesis.json"))
+		if err != nil || string(gotGenesis) != `{"chain_id":"real-genesis"}` {
+			t.Fatalf("restart overwrote genesis.json: %q", gotGenesis)
+		}
+		gotKey, err := os.ReadFile(filepath.Join(homeDir, "config", "node_key.json"))
+		if err != nil || string(gotKey) != `{"priv_key":"keep-me"}` {
+			t.Fatalf("restart overwrote node_key.json: %q", gotKey)
+		}
+		if _, err := os.Stat(filepath.Join(defaultsDir, "stale.txt")); !os.IsNotExist(err) {
+			t.Fatalf("stale scratch file was not wiped from defaultsDir")
+		}
+		if _, err := os.Stat(filepath.Join(defaultsDir, "config", "config.toml")); err != nil {
+			t.Fatalf("defaultsDir config.toml missing on restart: %v", err)
+		}
+	})
+
+	t.Run("interruption_with_partial_genesis_fragment_recovers_and_preserves_keys", func(t *testing.T) {
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "partial-home")
+		defaultsDir := filepath.Join(tmp, "defaults")
+		if err := os.MkdirAll(filepath.Join(homeDir, "data"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(homeDir, "config"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(defaultsDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate a first boot interrupted partway through writing genesis.json after creating both keys.
+		const origNodeKey = `{"priv_key":"preserved-node-key-bytes"}`
+		const origValKey = `{"priv_key":"preserved-val-key-bytes"}`
+		if err := os.WriteFile(filepath.Join(homeDir, ".chain-init-in-progress"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "config", "node_key.json"), []byte(origNodeKey), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "config", "priv_validator_key.json"), []byte(origValKey), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "config", "genesis.json"), []byte(`{"chain_id":"cosmoshub-4","app_state":{"bank":`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Write a Gaia-like stub that rejects a preexisting malformed genesis.json even with --overwrite
+		// and preserves preexisting node_key.json / priv_validator_key.json when present.
+		stub := filepath.Join(tmp, "strict-chaind")
+		stubScript := `#!/bin/sh
+set -e
+home=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--home" ]; then
+    home="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+if [ -e "$home/config/genesis.json" ]; then
+  if ! grep -q '}$' "$home/config/genesis.json"; then
+    echo "unexpected end of JSON input" >&2
+    exit 1
+  fi
+fi
+mkdir -p "$home/data" "$home/config"
+printf '{"chain_id":"cosmoshub-4"}\n' > "$home/config/genesis.json"
+[ -s "$home/config/node_key.json" ] || printf '{"priv_key":"generated"}\n' > "$home/config/node_key.json"
+[ -s "$home/config/priv_validator_key.json" ] || printf '{"priv_key":"generated-val"}\n' > "$home/config/priv_validator_key.json"
+printf 'moniker = "fresh-default"\n' > "$home/config/config.toml"
+printf 'minimum-gas-prices = "0uatom"\n' > "$home/config/app.toml"
+`
+		if err := os.WriteFile(stub, []byte(stubScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if out, err := runScript(t, stub, homeDir, defaultsDir, true); err != nil {
+			t.Fatalf("interrupted partial-genesis retry failed: %v\n%s", err, out)
+		}
+
+		if _, err := os.Stat(filepath.Join(homeDir, ".chain-init-complete")); err != nil {
+			t.Fatalf("expected .chain-init-complete after recovery: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(homeDir, ".chain-init-in-progress")); !os.IsNotExist(err) {
+			t.Fatalf("expected .chain-init-in-progress to be removed after recovery")
+		}
+		if _, err := os.Stat(filepath.Join(homeDir, "config", "genesis.json.interrupted")); !os.IsNotExist(err) {
+			t.Fatalf("expected genesis.json.interrupted to be cleaned up after recovery")
+		}
+		if got, err := os.ReadFile(filepath.Join(homeDir, "config", "node_key.json")); err != nil || string(got) != origNodeKey {
+			t.Fatalf("node_key.json was not preserved byte-for-byte: got %q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(homeDir, "config", "priv_validator_key.json")); err != nil || string(got) != origValKey {
+			t.Fatalf("priv_validator_key.json was not preserved byte-for-byte: got %q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(homeDir, "config", "genesis.json")); err != nil || !strings.Contains(string(got), `"chain_id":"cosmoshub-4"`) {
+			t.Fatalf("unexpected recovered genesis.json: got %q err=%v", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(defaultsDir, "config", "config.toml")); err != nil {
+			t.Fatalf("defaultsDir config.toml missing after partial-genesis recovery: %v", err)
+		}
+	})
+
+	t.Run("populated_legacy_home_without_marker_is_preserved", func(t *testing.T) {
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "legacy-home")
+		defaultsDir := filepath.Join(tmp, "defaults")
+		if err := os.MkdirAll(filepath.Join(homeDir, "data"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(homeDir, "config"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(defaultsDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "config", "genesis.json"), []byte(`{"chain_id":"legacy-genesis"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "config", "node_key.json"), []byte(`{"priv_key":"legacy-node-key"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(homeDir, "config", "priv_validator_key.json"), []byte(`{"priv_key":"legacy-val-key"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		callLog := filepath.Join(tmp, "calls.log")
+		stub := makeStubBinary(t, tmp, callLog, filepath.Join(tmp, "no-fail"))
+
+		if out, err := runScript(t, stub, homeDir, defaultsDir, false); err != nil {
+			t.Fatalf("legacy populated home run failed: %v\n%s", err, out)
+		}
+
+		// Marker should now exist, existing files must be preserved, and stub init must only have run on defaultsDir.
+		if _, err := os.Stat(filepath.Join(homeDir, ".chain-init-complete")); err != nil {
+			t.Fatalf("expected init marker to be recorded for populated legacy home: %v", err)
+		}
+		gotGenesis, err := os.ReadFile(filepath.Join(homeDir, "config", "genesis.json"))
+		if err != nil || string(gotGenesis) != `{"chain_id":"legacy-genesis"}` {
+			t.Fatalf("legacy genesis.json was overwritten: %q", gotGenesis)
+		}
+		calls, err := os.ReadFile(callLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(calls)) != defaultsDir {
+			t.Fatalf("expected stub init to run ONLY on defaultsDir %q, got calls:\n%s", defaultsDir, calls)
+		}
+	})
+
+	for _, withMarker := range []bool{true, false} {
+		label := "legacy_db_home"
+		if withMarker {
+			label = "marked_db_home"
+		}
+		t.Run(label+"_missing_key_and_truncated_genesis_never_reinit_pvc", func(t *testing.T) {
+			seedExistingDBHome := func(t *testing.T) (string, string, string, string) {
+				t.Helper()
+				tmp := t.TempDir()
+				homeDir := filepath.Join(tmp, "home")
+				defaultsDir := filepath.Join(tmp, "defaults")
+				if err := os.MkdirAll(filepath.Join(homeDir, "data", "application.db"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(homeDir, "config"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(defaultsDir, 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(homeDir, "data", "application.db", "CURRENT"), []byte("MANIFEST-000001\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(homeDir, "config", "genesis.json"), []byte(`{"chain_id":"custom-genesis"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(homeDir, "config", "node_key.json"), []byte(`{"priv_key":"custom-node-key"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(homeDir, "config", "priv_validator_key.json"), []byte(`{"priv_key":"custom-val-key"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if withMarker {
+					if err := os.WriteFile(filepath.Join(homeDir, ".chain-init-complete"), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				callLog := filepath.Join(tmp, "calls.log")
+				stub := makeStubBinary(t, tmp, callLog, filepath.Join(tmp, "no-fail"))
+				return homeDir, defaultsDir, callLog, stub
+			}
+
+			// 1. Missing node_key.json -> MUST fail with recovery message, NEVER invoke persistent init, and preserve genesis + keys + DB.
+			homeDir, defaultsDir, callLog, stub := seedExistingDBHome(t)
+			if err := os.Remove(filepath.Join(homeDir, "config", "node_key.json")); err != nil {
+				t.Fatal(err)
+			}
+			out, err := runScript(t, stub, homeDir, defaultsDir, false)
+			if err == nil {
+				t.Fatalf("expected failure when node_key.json is missing on existing home")
+			}
+			if !strings.Contains(string(out), "missing config/node_key.json") {
+				t.Fatalf("expected recovery message for missing node_key.json, got:\n%s", out)
+			}
+			if _, statErr := os.Stat(callLog); !os.IsNotExist(statErr) {
+				calls, _ := os.ReadFile(callLog)
+				t.Fatalf("stub init must not be called when existing home is missing a key, got calls:\n%s", calls)
+			}
+			if got, _ := os.ReadFile(filepath.Join(homeDir, "config", "genesis.json")); string(got) != `{"chain_id":"custom-genesis"}` {
+				t.Fatalf("custom genesis.json was overwritten: %q", got)
+			}
+			if got, _ := os.ReadFile(filepath.Join(homeDir, "config", "priv_validator_key.json")); string(got) != `{"priv_key":"custom-val-key"}` {
+				t.Fatalf("priv_validator_key.json was modified: %q", got)
+			}
+			if got, _ := os.ReadFile(filepath.Join(homeDir, "data", "application.db", "CURRENT")); string(got) != "MANIFEST-000001\n" {
+				t.Fatalf("application.db state was modified: %q", got)
+			}
+
+			// 2. Truncated genesis.json WITHOUT genesisURL -> MUST fail with recovery message and never run persistent init.
+			homeDir, defaultsDir, callLog, stub = seedExistingDBHome(t)
+			if err := os.Truncate(filepath.Join(homeDir, "config", "genesis.json"), 0); err != nil {
+				t.Fatal(err)
+			}
+			out, err = runScript(t, stub, homeDir, defaultsDir, false)
+			if err == nil {
+				t.Fatalf("expected failure when genesis.json is truncated and no genesisURL is configured")
+			}
+			if !strings.Contains(string(out), "no bootstrap.genesisURL is configured") {
+				t.Fatalf("expected recovery message for truncated genesis without URL, got:\n%s", out)
+			}
+			if _, statErr := os.Stat(callLog); !os.IsNotExist(statErr) {
+				calls, _ := os.ReadFile(callLog)
+				t.Fatalf("stub init must not run on truncated genesis without URL, got calls:\n%s", calls)
+			}
+
+			// 3. Truncated genesis.json WITH genesisURL -> MUST NOT run persistent init, preserves keys & DB,
+			// generates fresh defaultsDir, and exits 0 so bootstrap can repair genesis.json cleanly.
+			homeDir, defaultsDir, callLog, stub = seedExistingDBHome(t)
+			if err := os.Truncate(filepath.Join(homeDir, "config", "genesis.json"), 0); err != nil {
+				t.Fatal(err)
+			}
+			out, err = runScript(t, stub, homeDir, defaultsDir, true)
+			if err != nil {
+				t.Fatalf("expected chain-init to defer genesis repair to bootstrap when genesisURL is set: %v\n%s", err, out)
+			}
+			calls, err := os.ReadFile(callLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(string(calls)) != defaultsDir {
+				t.Fatalf("expected stub init ONLY on defaultsDir %q, got calls:\n%s", defaultsDir, calls)
+			}
+			if got, _ := os.ReadFile(filepath.Join(homeDir, "config", "node_key.json")); string(got) != `{"priv_key":"custom-node-key"}` {
+				t.Fatalf("node_key.json was modified: %q", got)
+			}
+			if got, _ := os.ReadFile(filepath.Join(homeDir, "config", "priv_validator_key.json")); string(got) != `{"priv_key":"custom-val-key"}` {
+				t.Fatalf("priv_validator_key.json was modified: %q", got)
+			}
+			if got, _ := os.ReadFile(filepath.Join(homeDir, "data", "application.db", "CURRENT")); string(got) != "MANIFEST-000001\n" {
+				t.Fatalf("application.db state was modified: %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(defaultsDir, "config", "config.toml")); err != nil {
+				t.Fatalf("defaultsDir config.toml missing when deferring genesis repair: %v", err)
+			}
+		})
+	}
+}
+
+func TestGeneratedCRD_CELValidationRulesAreASCIIAndWellFormed(t *testing.T) {
+	crdBytes, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", "cosmos.deferlabs.dev_cosmosnodes.yaml"))
+	if err != nil {
+		t.Fatalf("read generated CRD: %v", err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(crdBytes, &doc); err != nil {
+		t.Fatalf("unmarshal generated CRD YAML: %v", err)
+	}
+
+	var rules []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch node := v.(type) {
+		case map[string]any:
+			if vals, ok := node["x-kubernetes-validations"].([]any); ok {
+				for _, item := range vals {
+					if m, ok := item.(map[string]any); ok {
+						if rule, ok := m["rule"].(string); ok {
+							rules = append(rules, rule)
+						}
+					}
+				}
+			}
+			for _, child := range node {
+				walk(child)
+			}
+		case []any:
+			for _, child := range node {
+				walk(child)
+			}
+		}
+	}
+	walk(doc)
+
+	if len(rules) < 6 {
+		t.Fatalf("expected at least 6 CEL rules in generated CRD, got %d: %q", len(rules), rules)
+	}
+	var foundBootstrapRule bool
+	for _, rule := range rules {
+		for _, r := range rule {
+			if r > unicode.MaxASCII {
+				t.Fatalf("CEL rule contains non-ASCII character %q (%U): %s", r, r, rule)
+			}
+		}
+		if strings.Contains(rule, "genesisSHA256") && strings.Contains(rule, "size(self.genesisURL) > 0") {
+			foundBootstrapRule = true
+		}
+	}
+	if !foundBootstrapRule {
+		t.Fatalf("expected size()-based bootstrap CEL rule in generated CRD, got rules: %q", rules)
+	}
 }
 
 func TestCosmosNodeReconciler_InvalidTOMLFailsCleanly(t *testing.T) {

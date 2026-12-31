@@ -44,8 +44,9 @@ lint: generate
 fmt:
 	golangci-lint fmt ./...
 
-## Verify cmd/manager does not transitively link embedded DB engines.
+## Verify cmd/manager and cmd/node-agent do not transitively link forbidden dependencies.
 MANAGER_PKG ?= ./cmd/manager
+NODE_AGENT_PKG ?= ./cmd/node-agent
 check-deps: generate
 	@set -eu; \
 	deps="$$(CGO_ENABLED=0 go list -deps $(MANAGER_PKG))"; \
@@ -53,6 +54,13 @@ check-deps: generate
 	if [ -n "$$bad" ]; then \
 		echo "ERROR: $(MANAGER_PKG) transitively depends on forbidden DB packages:"; \
 		echo "$$bad"; \
+		exit 1; \
+	fi; \
+	agent_deps="$$(CGO_ENABLED=0 go list -deps $(NODE_AGENT_PKG))"; \
+	agent_bad="$$(printf '%s\n' "$$agent_deps" | grep -E 'github\.com/cockroachdb/pebble|github\.com/syndtr/goleveldb|github\.com/cosmos/cosmos-db|internal/cosmosdb|sigs\.k8s\.io/controller-runtime|k8s\.io/client-go' || true)"; \
+	if [ -n "$$agent_bad" ]; then \
+		echo "ERROR: $(NODE_AGENT_PKG) transitively depends on forbidden packages:"; \
+		echo "$$agent_bad"; \
 		exit 1; \
 	fi
 
@@ -66,4 +74,5 @@ check: vet modernize lint check-deps test
 ## Build pure-Go (CGO_ENABLED=0) binaries.
 build: generate
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(LOCALBIN)/manager ./cmd/manager
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(LOCALBIN)/node-agent ./cmd/node-agent
 	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o $(LOCALBIN)/phase0-probe ./cmd/phase0-probe
