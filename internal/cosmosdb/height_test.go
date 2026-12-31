@@ -1,7 +1,9 @@
 package cosmosdb
 
 import (
+	"bytes"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,19 +12,52 @@ import (
 
 	"github.com/cockroachdb/pebble"
 	"github.com/syndtr/goleveldb/leveldb"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 func TestEncodeDecodeStdInt64(t *testing.T) {
-	cases := []int64{0, 1, 42, 8400000, 123456789012}
+	cases := []int64{math.MinInt64, -1, 0, 1, 42, 8400000, math.MaxInt64}
 	for _, want := range cases {
 		enc := EncodeStdInt64(want)
-		got, err := DecodeStdInt64(enc)
+		stdEnc, err := proto.Marshal(wrapperspb.Int64(want))
+		if err != nil {
+			t.Fatalf("wrapperspb marshal(%d): %v", want, err)
+		}
+		if !bytes.Equal(enc, stdEnc) {
+			t.Fatalf("EncodeStdInt64(%d) = %x, want standard protobuf %x", want, enc, stdEnc)
+		}
+		got, err := DecodeStdInt64(stdEnc)
 		if err != nil {
 			t.Fatalf("DecodeStdInt64(%d) unexpected err: %v", want, err)
 		}
 		if got != want {
 			t.Fatalf("DecodeStdInt64 round-trip: got %d, want %d", got, want)
 		}
+	}
+}
+
+func TestReadApplicationHeight_RejectsNegativeHeight(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, ApplicationDBName)
+
+	db, err := pebble.Open(dbPath, &pebble.Options{Logger: noopPebbleLogger{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	negBytes, err := proto.Marshal(wrapperspb.Int64(-1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Set([]byte(LatestVersionKey), negBytes, pebble.Sync); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ReadApplicationHeight(dataDir, BackendPebbleDB); err == nil {
+		t.Fatalf("expected error for negative application height (-1), got nil")
 	}
 }
 
@@ -90,7 +125,7 @@ func TestHelperHoldDBLock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("helper pebble open: %v", err)
 		}
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		if err := db.Set([]byte(LatestVersionKey), EncodeStdInt64(100), pebble.Sync); err != nil {
 			t.Fatal(err)
 		}
@@ -103,7 +138,7 @@ func TestHelperHoldDBLock(t *testing.T) {
 		if err != nil {
 			t.Fatalf("helper goleveldb open: %v", err)
 		}
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		if err := db.Put([]byte(LatestVersionKey), EncodeStdInt64(100), nil); err != nil {
 			t.Fatal(err)
 		}
@@ -121,7 +156,7 @@ func TestReadApplicationHeight_DetectsLiveWriter(t *testing.T) {
 			dbPath := filepath.Join(dataDir, ApplicationDBName)
 			readyFile := filepath.Join(t.TempDir(), "ready")
 
-			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldDBLock$")
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHelperHoldDBLock$")
 			cmd.Env = append(os.Environ(),
 				"TEST_HOLD_LOCK_BACKEND="+string(backend),
 				"TEST_HOLD_LOCK_PATH="+dbPath,

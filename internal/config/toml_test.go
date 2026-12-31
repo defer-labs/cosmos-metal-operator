@@ -93,7 +93,7 @@ func TestRenderOverlays_DeterministicHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		got, err := RenderOverlays(spec)
 		if err != nil {
 			t.Fatal(err)

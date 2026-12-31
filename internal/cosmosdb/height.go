@@ -13,7 +13,8 @@ import (
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"golang.org/x/sys/unix"
-	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // Backend identifies the Cosmos SDK application database backend.
@@ -80,48 +81,24 @@ func ReadApplicationHeight(dataDir string, backend Backend) (int64, error) {
 	return height, nil
 }
 
-// DecodeStdInt64 decodes the protobuf Int64Value wire format used by
-// cosmossdk.io/store/rootmulti (gogotypes.StdInt64Marshal).
+// DecodeStdInt64 decodes the signed protobuf google.protobuf.Int64Value wire format
+// used by cosmossdk.io/store/rootmulti (gogotypes.StdInt64Marshal).
 func DecodeStdInt64(data []byte) (int64, error) {
-	if len(data) == 0 {
-		return 0, nil
+	var msg wrapperspb.Int64Value
+	if err := proto.Unmarshal(data, &msg); err != nil {
+		return 0, fmt.Errorf("unmarshal Int64Value: %w", err)
 	}
-	var val int64
-	b := data
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			return 0, fmt.Errorf("invalid protobuf tag: %w", protowire.ParseError(n))
-		}
-		b = b[n:]
-		if num == 1 && typ == protowire.VarintType {
-			v, m := protowire.ConsumeVarint(b)
-			if m < 0 {
-				return 0, fmt.Errorf("invalid int64 varint: %w", protowire.ParseError(m))
-			}
-			val = int64(v)
-			b = b[m:]
-			continue
-		}
-		m := protowire.ConsumeFieldValue(num, typ, b)
-		if m < 0 {
-			return 0, fmt.Errorf("invalid field %d: %w", num, protowire.ParseError(m))
-		}
-		b = b[m:]
-	}
-	return val, nil
+	return msg.GetValue(), nil
 }
 
-// EncodeStdInt64 encodes an int64 in the protobuf Int64Value wire format
-// matching gogotypes.StdInt64Marshal (used in tests and fixtures).
+// EncodeStdInt64 encodes a signed int64 in the protobuf google.protobuf.Int64Value
+// wire format matching gogotypes.StdInt64Marshal.
 func EncodeStdInt64(v int64) []byte {
-	if v == 0 {
-		return nil
+	bz, err := proto.Marshal(wrapperspb.Int64(v))
+	if err != nil {
+		panic(fmt.Sprintf("marshal Int64Value(%d): %v", v, err))
 	}
-	var b []byte
-	b = protowire.AppendTag(b, 1, protowire.VarintType)
-	b = protowire.AppendVarint(b, uint64(v))
-	return b
+	return bz
 }
 
 func readKeyPebbleRO(dbPath string, key []byte) ([]byte, error) {
@@ -137,7 +114,7 @@ func readKeyPebbleRO(dbPath string, key []byte) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("open pebble read-only %s: %w", dbPath, err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	val, closer, err := db.Get(key)
 	if err != nil {
@@ -146,7 +123,7 @@ func readKeyPebbleRO(dbPath string, key []byte) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("pebble get %q: %w", string(key), err)
 	}
-	defer closer.Close()
+	defer func() { _ = closer.Close() }()
 
 	out := make([]byte, len(val))
 	copy(out, val)
@@ -167,11 +144,11 @@ func readKeyGoLevelDBRO(dbPath string, key []byte) ([]byte, error) {
 	})
 	if err != nil {
 		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%w: %v", ErrDatabaseLocked, err)
+			return nil, fmt.Errorf("%w: %w", ErrDatabaseLocked, err)
 		}
 		return nil, fmt.Errorf("open goleveldb read-only %s: %w", dbPath, err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	val, err := db.Get(key, nil)
 	if err != nil {
@@ -206,7 +183,7 @@ func (r *readOnlyPebbleFS) MkdirAll(string, os.FileMode) error { return syscall.
 // LOCK file opened O_RDONLY. This succeeds on readOnly: true mounts while still
 // detecting any active Pebble writer holding F_WRLCK.
 func (r *readOnlyPebbleFS) Lock(name string) (io.Closer, error) {
-	f, err := os.OpenFile(name, os.O_RDONLY, 0)
+	f, err := os.OpenFile(filepath.Clean(name), os.O_RDONLY, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", ErrLockFileMissing, name)
@@ -232,6 +209,6 @@ func (r *readOnlyPebbleFS) Lock(name string) (io.Closer, error) {
 
 type noopPebbleLogger struct{}
 
-func (noopPebbleLogger) Infof(string, ...interface{})  {}
-func (noopPebbleLogger) Errorf(string, ...interface{}) {}
-func (noopPebbleLogger) Fatalf(string, ...interface{}) {}
+func (noopPebbleLogger) Infof(string, ...any)  {}
+func (noopPebbleLogger) Errorf(string, ...any) {}
+func (noopPebbleLogger) Fatalf(string, ...any) {}

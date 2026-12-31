@@ -81,9 +81,15 @@ spec:
                     type: string
                   home:
                     default: /chain
-                    description: Chain home directory mounted inside the container
-                      (e.g. "/chain").
+                    description: |-
+                      Chain home directory mounted inside the container (e.g. "/chain").
+                      Must be an absolute non-root path that does not overlap /etc/cosmos-overlays.
                     type: string
+                    x-kubernetes-validations:
+                    - message: chain.home must be an absolute non-root path that does
+                        not overlap /etc/cosmos-overlays
+                      rule: self == '' || (self.startsWith('/') && self != '/' &&
+                        self != '/etc' && self != '/etc/cosmos-overlays' && !self.startsWith('/etc/cosmos-overlays/'))
                   id:
                     description: Genesis chain-id (e.g. "cosmoshub-4").
                     minLength: 1

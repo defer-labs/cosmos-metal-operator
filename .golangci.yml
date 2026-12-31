@@ -1,0 +1,146 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - depguard
+    - errorlint
+    - exhaustive
+    - forbidigo
+    - gochecksumtype
+    - gosec
+    - modernize
+    - nilerr
+    - nilnil
+    - noctx
+    - nolintlint
+
+  settings:
+    exhaustive:
+      default-signifies-exhaustive: false
+
+    gochecksumtype:
+      default-signifies-exhaustive: false
+
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+    depguard:
+      rules:
+        repo_wide:
+          files:
+            - "$all"
+          deny:
+            - pkg: "io/ioutil"
+              desc: "Deprecated; use os and io packages."
+            - pkg: "math/rand$"
+              desc: "Use math/rand/v2 (or crypto/rand for security-sensitive values)."
+            - pkg: "log$"
+              desc: "Use controller-runtime logr in controllers or log/slog in CLIs/workers."
+            - pkg: "gopkg.in/yaml.v3"
+              desc: "Archived; use go.yaml.in/yaml/v3."
+            - pkg: "net/http/pprof"
+              desc: "Unauthenticated profiling must not be registered globally."
+            - pkg: "github.com/google/uuid"
+              desc: "Use stdlib uuid package (Go 1.27+)."
+            - pkg: "crypto/md5"
+              desc: "Weak hash; use crypto/sha256."
+            - pkg: "crypto/sha1"
+              desc: "Weak hash; use crypto/sha256."
+            - pkg: "sigs.k8s.io/controller-runtime/pkg/scheme"
+              desc: "Deprecated; use k8s.io/apimachinery/pkg/runtime.NewSchemeBuilder."
+
+        api_lightweight:
+          files:
+            - "**/api/**"
+            - "!$test"
+          deny:
+            - pkg: "sigs.k8s.io/controller-runtime"
+              desc: "API packages must stay lightweight and depend only on k8s.io/apimachinery."
+            - pkg: "k8s.io/client-go"
+              desc: "API packages must not import k8s.io/client-go."
+            - pkg: "net/http"
+              desc: "API packages define schemas only."
+
+        manager_no_embedded_db:
+          files:
+            - "**/cmd/manager/**"
+            - "**/internal/controller/**"
+            - "!$test"
+          deny:
+            - pkg: "github.com/defer-labs/cosmos-metal-operator/internal/cosmosdb"
+              desc: "Offline DB inspection belongs in dedicated worker binaries, never the operator manager."
+            - pkg: "github.com/cockroachdb/pebble"
+              desc: "Offline DB inspection belongs in dedicated worker packages, never the operator manager."
+            - pkg: "github.com/syndtr/goleveldb"
+              desc: "Offline DB inspection belongs in dedicated worker packages, never the operator manager."
+            - pkg: "github.com/cosmos/cosmos-db"
+              desc: "Offline DB inspection belongs in dedicated worker packages, never the operator manager."
+
+        cosmosdb_no_network:
+          files:
+            - "**/internal/cosmosdb/**"
+            - "!$test"
+          deny:
+            - pkg: "net$"
+              desc: "Offline database inspection must remain strictly local and zero-network."
+            - pkg: "net/http"
+              desc: "Offline database inspection must remain strictly local and zero-network."
+            - pkg: "os/exec"
+              desc: "Offline database inspection must not execute subprocesses."
+
+        config_pure:
+          files:
+            - "**/internal/config/**"
+            - "!$test"
+          deny:
+            - pkg: "net$"
+              desc: "TOML config rendering and merging must remain pure and zero-network."
+            - pkg: "net/http"
+              desc: "TOML config rendering and merging must remain pure and zero-network."
+            - pkg: "os/exec"
+              desc: "TOML config rendering and merging must not execute subprocesses."
+
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^fmt\.Print(f|ln)?$
+          msg: "Use structured logging (logr in controllers, log/slog in workers) instead of fmt.Print*."
+        - pattern: ^http\.(DefaultClient|DefaultTransport|Get|Post|PostForm|Head)$
+          msg: "Construct an explicit *http.Client with timeouts instead of using package-level defaults."
+        - pattern: ^exec\.Command(Context)?$
+          msg: "Runtime subprocess execution is forbidden outside tests."
+        - pattern: ^os\.Setenv$
+          msg: "Mutating process-wide environment variables is forbidden; pass configuration explicitly."
+        - pattern: ^client\.GracePeriodSeconds$
+          msg: "Do not override Pod terminationGracePeriodSeconds on Delete (prevents accidental zero-grace force deletes)."
+
+  exclusions:
+    generated: strict
+    paths:
+      - zz_generated\..*\.go$
+    rules:
+      - path: ^cmd/phase0-probe/
+        linters:
+          - forbidigo
+        text: "fmt\\.Print"
+      - path: _test\.go$
+        linters:
+          - forbidigo
+          - gosec
+
+formatters:
+  enable:
+    - gofumpt
+  settings:
+    gofumpt:
+      module-path: github.com/defer-labs/cosmos-metal-operator
+      extra:
+        group-params: true
+        clothe-returns: true
+  exclusions:
+    generated: strict
+    paths:
+      - zz_generated\..*\.go$
