@@ -1,20 +1,34 @@
 LOCALBIN ?= $(shell pwd)/bin
 CONTROLLER_GEN_VERSION ?= v0.23.0
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen-$(CONTROLLER_GEN_VERSION)
+ENVTEST_VERSION ?= v0.0.0-20261123162629-03342ca942bc
+ENVTEST ?= $(LOCALBIN)/setup-envtest-$(ENVTEST_VERSION)
+ENVTEST_K8S_VERSION ?= 1.35.0
 LDFLAGS ?= -s -w
 
-.PHONY: controller-gen generate manifests vet modernize lint fmt check-deps test check build
+.PHONY: controller-gen setup-envtest generate manifests vet modernize lint fmt check-deps test test-envtest check build
 
 $(LOCALBIN):
 	mkdir -p $(LOCALBIN)
 
 ## Install exact pinned controller-gen version into ./bin if missing or mismatched.
 controller-gen: $(LOCALBIN)
-	@if [ ! -x "$(CONTROLLER_GEN)" ] || ! "$(CONTROLLER_GEN)" --version 2>/dev/null | grep -Fq "Version: $(CONTROLLER_GEN_VERSION)"; then \
+	@set -eu; \
+	if [ ! -x "$(CONTROLLER_GEN)" ] || ! "$(CONTROLLER_GEN)" --version 2>/dev/null | grep -Fq "Version: $(CONTROLLER_GEN_VERSION)"; then \
 		tmpdir="$$(mktemp -d)"; \
-		GOFLAGS="" GOBIN="$$tmpdir" go install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_GEN_VERSION) && \
+		trap 'rm -rf "$$tmpdir"' EXIT; \
+		GOFLAGS="" GOBIN="$$tmpdir" go install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_GEN_VERSION); \
 		mv "$$tmpdir/controller-gen" "$(CONTROLLER_GEN)"; \
-		rm -rf "$$tmpdir"; \
+	fi
+
+## Install exact pinned setup-envtest binary into ./bin if missing.
+setup-envtest: $(LOCALBIN)
+	@set -eu; \
+	if [ ! -x "$(ENVTEST)" ]; then \
+		tmpdir="$$(mktemp -d)"; \
+		trap 'rm -rf "$$tmpdir"' EXIT; \
+		GOFLAGS="" GOBIN="$$tmpdir" go install sigs.k8s.io/controller-runtime/tools/setup-envtest@$(ENVTEST_VERSION); \
+		mv "$$tmpdir/setup-envtest" "$(ENVTEST)"; \
 	fi
 
 ## Generate DeepCopy methods for API types.
@@ -67,6 +81,12 @@ check-deps: generate
 ## Run unit tests with the race detector.
 test: generate manifests
 	CGO_ENABLED=1 go test -race -count=1 ./...
+
+## Run envtest CRD/CEL/SSA/RBAC integration tests against a real kube-apiserver.
+test-envtest: generate manifests setup-envtest
+	@set -eu; \
+	assets="$$("$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)/k8s" -p path)"; \
+	ENVTEST_REQUIRED=1 KUBEBUILDER_ASSETS="$$assets" CGO_ENABLED=1 go test -race -count=1 -v ./internal/controller/... -run TestEnvtest
 
 ## Run all static checks and tests.
 check: vet modernize lint check-deps test

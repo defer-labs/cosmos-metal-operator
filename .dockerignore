@@ -1,0 +1,7 @@
+.git
+.agent-docs
+.drone.star
+AGENTS.md
+bin/
+hack/
+*.md

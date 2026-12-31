@@ -1,0 +1,55 @@
+# Sample CosmosNode template for Phase 1 single-node K3s bare-metal deployment.
+#
+# Prerequisites before scaling replicas to 1:
+#   1. Provision the local-nvme StorageClass on K3s (see hack/k3s/00-storageclass-local-nvme.yaml).
+#   2. Label NVMe-equipped K3s nodes:
+#        kubectl label node <node-name> node-role.kubernetes.io/nvme=true
+#   3. Install the operator (kubectl apply -k config/default) and ensure the manager and
+#      node-agent helper images are published/pullable by your cluster.
+#   4. Configure verified network inputs below (genesisURL, genesisSHA256, and addrbookURL
+#      and/or [p2p] seeds / persistent_peers) — starting gaiad without a genesis containing
+#      validators panics with "validator set is empty after InitGenesis".
+#   5. Change spec.replicas from 0 to 1.
+apiVersion: cosmos.deferlabs.dev/v1alpha1
+kind: CosmosNode
+metadata:
+  name: cosmos-hub
+  namespace: default
+spec:
+  # Ship scaled to 0 until verified genesisURL + peer discovery inputs are configured.
+  replicas: 0
+  chain:
+    id: cosmoshub-4
+    binary: gaiad
+    home: /chain
+    image: ghcr.io/cosmos/gaia:v29.2.1
+    dbBackend: goleveldb
+    appDbBackend: pebbledb
+    configTomlOverrides: |
+      [p2p]
+      max_num_inbound_peers = 40
+      max_num_outbound_peers = 20
+      # Add verified seed/peer addresses for your network before scaling replicas to 1:
+      # seeds = "<node-id>@<host>:26656"
+      # persistent_peers = "<node-id>@<host>:26656"
+    appTomlOverrides: |
+      minimum-gas-prices = "0.0025uatom"
+      pruning = "custom"
+      pruning-keep-recent = "100"
+      pruning-interval = "10"
+  # Uncomment and replace with verified artifacts for your target chain before scaling replicas to 1:
+  # bootstrap:
+  #   genesisURL: https://snapshots.example.com/cosmoshub-4/genesis.json.gz
+  #   genesisSHA256: "<64-char-hex-sha256-of-decoded-genesis.json>"
+  #   addrbookURL: https://snapshots.example.com/cosmoshub-4/addrbook.json
+  storage:
+    storageClassName: local-nvme
+    size: 2Ti
+    fsOwnership:
+      runAsUser: 1025
+      runAsGroup: 1025
+      chownInitContainer: true
+  health:
+    requireSynced: true
+  nodeSelector:
+    node-role.kubernetes.io/nvme: "true"

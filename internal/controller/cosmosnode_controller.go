@@ -10,6 +10,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -22,7 +23,9 @@ import (
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	cosmosv1alpha1 "github.com/defer-labs/cosmos-metal-operator/api/v1alpha1"
 	"github.com/defer-labs/cosmos-metal-operator/internal/config"
@@ -48,6 +51,7 @@ const (
 	healthcheckPortName        = "healthcheck"
 	healthcheckPort            = int32(1251)
 	configHashMismatchExitCode = int32(4)
+	defaultReconcileTimeout    = 30 * time.Second
 
 	// DefaultHelperImage is the default container image providing the node-agent helper binary.
 	DefaultHelperImage = "ghcr.io/defer-labs/cosmos-metal-operator-node-agent:latest"
@@ -193,7 +197,7 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonUnsupportedReplicas, msg), nil, nil, nil); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
-		return ctrl.Result{}, fmt.Errorf("%w: %s", ErrUnsupportedReplicas, msg)
+		return ctrl.Result{}, reconcile.TerminalError(fmt.Errorf("%w: %s", ErrUnsupportedReplicas, msg))
 	}
 
 	instanceName := fmt.Sprintf("%s-0", node.Name)
@@ -220,30 +224,38 @@ func (r *CosmosNodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// 1. Validate chain.home, bootstrap settings, and render deterministic TOML overlays before touching any resources.
 	chainHome, err := resolveChainHome(node.Spec.Chain.Home)
 	if err != nil {
-		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil, nil)
-		return ctrl.Result{}, err
+		if statusErr := r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil, nil); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{}, reconcile.TerminalError(err)
 	}
 
 	if err := validateBootstrap(node.Spec.Bootstrap); err != nil {
-		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil, nil)
-		return ctrl.Result{}, err
+		if statusErr := r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, err.Error()), nil, nil, nil); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{}, reconcile.TerminalError(err)
 	}
 
 	overlays, err := config.RenderOverlays(node.Spec.Chain)
 	if err != nil {
 		wrapped := fmt.Errorf("%w: %w", ErrInvalidConfig, err)
-		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, wrapped.Error()), nil, nil, nil)
-		return ctrl.Result{}, wrapped
+		if statusErr := r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, wrapped.Error()), nil, nil, nil); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{}, reconcile.TerminalError(wrapped)
 	}
 	if overlays.RPC.Port == healthcheckPort {
 		conflictErr := fmt.Errorf("%w: rpc.laddr port %d conflicts with reserved healthcheck sidecar port %d",
 			ErrInvalidConfig, overlays.RPC.Port, healthcheckPort)
-		_ = r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
-			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, conflictErr.Error()), nil, nil, nil)
-		return ctrl.Result{}, conflictErr
+		if statusErr := r.updateStatus(ctx, &node, cosmosv1alpha1.PhaseError,
+			readyCondition(node.Generation, metav1.ConditionFalse, cosmosv1alpha1.ReasonInvalidConfig, conflictErr.Error()), nil, nil, nil); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{}, reconcile.TerminalError(conflictErr)
 	}
 
 	desiredBootstrapHash := bootstrapHash(node.Spec.Bootstrap)
@@ -1188,5 +1200,8 @@ func (r *CosmosNodeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.ConfigMap{}).
 		Owns(&corev1.PersistentVolumeClaim{}).
 		Owns(&corev1.Pod{}).
+		WithOptions(ctrlcontroller.Options{
+			ReconciliationTimeout: defaultReconcileTimeout,
+		}).
 		Complete(r)
 }

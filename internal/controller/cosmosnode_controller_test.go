@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/yaml"
 
 	cosmosv1alpha1 "github.com/defer-labs/cosmos-metal-operator/api/v1alpha1"
@@ -419,6 +420,9 @@ func TestCosmosNodeReconciler_RejectsUnsupportedReplicas(t *testing.T) {
 	_, err := reconciler.Reconcile(ctx, req)
 	if !errors.Is(err, ErrUnsupportedReplicas) {
 		t.Fatalf("expected ErrUnsupportedReplicas for replicas=2, got %v", err)
+	}
+	if !errors.Is(err, reconcile.TerminalError(nil)) {
+		t.Fatalf("expected user-fixable ErrUnsupportedReplicas to be wrapped with reconcile.TerminalError, got %v", err)
 	}
 
 	var updated cosmosv1alpha1.CosmosNode
@@ -2149,6 +2153,9 @@ func TestCosmosNodeReconciler_InvalidTOMLFailsCleanly(t *testing.T) {
 	_, err := reconciler.Reconcile(ctx, req)
 	if !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig, got %v", err)
+	}
+	if !errors.Is(err, reconcile.TerminalError(nil)) {
+		t.Fatalf("expected user-fixable ErrInvalidConfig to be wrapped with reconcile.TerminalError, got %v", err)
 	}
 
 	var updated cosmosv1alpha1.CosmosNode
